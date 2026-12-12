@@ -25,7 +25,7 @@
 | `src/forward/spec.rs` | SSH-style `-L`/`-R` TCP and Unix socket spec parsing, `open`/`share` target parsing, and URL host/port rewriting |
 | `src/forward/tunnel.rs` | `com.superlogical.tunnel` block lifecycle, `ForwardManager`, TCP/Unix listener and dialer loops, reconnect backoff, and `list_server_forwards` |
 | `src/forward/store.rs` | `$XDG_STATE_HOME/zrex/forwards.json` persistence and single-instance `forwards.lock` file locking for `zrex pick` |
-| `src/forward/browser.rs` | Cross-platform local browser launcher (`$BROWSER`, `open`/`xdg-open`) for `zrex forward open` and picker `o` |
+| `src/forward/browser.rs` | Cross-platform local browser launcher (`$BROWSER`, `open`/`xdg-open`) for `zrex forward open`, picker `o`, and a `client_perform_requested` URL from another client's `rex open` |
 | `src/app/mod.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, live pass-through loop, events, and detach-interruptible reconnection |
 | `src/app/replies.rs` | Host terminal theme representation, query batching, escape-sequence reply parser (`Replies`), and DA1 detection |
 | `src/app/keys.rs` | Detach-key and Alt-passthrough sequence parsing (legacy, Kitty CSI-u, xterm `modifyOtherKeys`) |
@@ -104,6 +104,10 @@ Programs in a block ask the server, not the host terminal, for colors and status
   ```
   Server-level events (such as `session_destroyed`) arrive with their fields directly under `payload.payload`. `rex::proto::unwrap_event` normalizes both into `(event_name, body)` with `session_id` attached.
 - `session.bootstrap` with `event_scope: "session"` omits `block_event`, which prevents bell and OSC 52 clipboard events from arriving. `zrex` always bootstraps with `event_scope: "all"`.
+
+### Requests That Name This Client
+- `client_perform_requested` asks this client to perform one of its actions for another client's `client.perform`, such as `rex open` sending a URL. The request names a client, not a session: the server passes `session_id` on unchecked, and the requester need not be attached to it. `Attached::event` answers these before its session filter, and `answer_perform` replies with `client.reply` (`result: null` on success, `refused` when the URL does not open, `bad_request` without a url, `not_supported` for any other action) so the caller fails fast instead of waiting out its timeout (10 seconds by default).
+- A Rex terminal sets `BROWSER=rex-open`, which would send an opened URL back to a Rex server. `build_browser_commands` skips `rex`, `rex-open` and `zrex` entries, and every launched opener runs with `BROWSER` removed so a fallback inside `xdg-open` cannot loop either.
 
 ### Windows, Splits, and Block Ownership
 - No RPC attaches to a window directly. A client attaches to a session, and `session.view` returns the session's windows, their labels, their `focused_block_id` / `zoomed_block_id`, and their layers' `blocks`.

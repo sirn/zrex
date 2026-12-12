@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::{DetachKey, ServerConfig};
+use crate::forward::browser;
 use crate::rex::control::{CALL_TIME, CallTimeout, Control, Events};
 use crate::rex::data::{Data, StreamClosed};
 use crate::rex::proto;
@@ -628,6 +629,62 @@ impl Ending {
     }
 }
 
+/// The `client.reply` that answers a `client_perform_requested` event, or
+/// `None` when the event names no call to answer.
+fn perform_reply(body: &Value, open: impl Fn(&str) -> Result<()>) -> Option<Value> {
+    let call_id = body.get("call_id").and_then(Value::as_str)?;
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reply = match action {
+        "client.url.open" => {
+            let url = body
+                .get("args")
+                .and_then(|args| args.get("url"))
+                .and_then(Value::as_str);
+            match url {
+                Some(url) => match open(url) {
+                    Ok(()) => json!({"call_id": call_id, "result": null}),
+                    Err(error) => reply_error(call_id, "refused", &format!("{error:#}")),
+                },
+                None => reply_error(
+                    call_id,
+                    "bad_request",
+                    "client.url.open needs a url argument",
+                ),
+            }
+        }
+        // Answering an action zrex cannot perform keeps `rex open` from
+        // waiting out its whole timeout for an answer that never comes.
+        other => reply_error(
+            call_id,
+            "not_supported",
+            &format!("zrex cannot perform {other}"),
+        ),
+    };
+    Some(reply)
+}
+
+/// Answers a `client_perform_requested` event. A request names this client and
+/// not its session, and the server passes the session on unchecked, so the
+/// attach loop answers it before the session filter.
+fn answer_perform(body: &Value, ctrl: &mut Control) {
+    let browser_env = std::env::var("BROWSER").ok();
+    let reply = perform_reply(body, |url| {
+        browser::open_client_url(url, browser_env.as_deref())
+    });
+    if let Some(reply) = reply {
+        // The caller waits for this answer, not for its response, so the attach
+        // loop does not wait for the round trip.
+        let _ = ctrl.post("client.reply", reply);
+    }
+}
+
+fn reply_error(call_id: &str, code: &str, message: &str) -> Value {
+    json!({"call_id": call_id, "error": {"code": code, "message": message}})
+}
+
 struct Attached<'a> {
     server: &'a ServerAddress,
     session_id: String,
@@ -1068,6 +1125,12 @@ impl<'a> Attached<'a> {
         body: &Value,
         ctrl: &mut Control,
     ) -> Result<Option<Ending>> {
+        // A perform request may name a session this client is not attached to,
+        // and the server never checked that name, so answer it before the
+        // filter below drops it unanswered.
+        if event == "client_perform_requested" {
+            answer_perform(body, ctrl);
+        }
         let session = body
             .get("session_id")
             .and_then(Value::as_str)
@@ -1449,7 +1512,8 @@ mod tests {
     use super::terminal::InputReader;
     use super::{
         Attached, BlockSelection, Ending, Flow, RETRY_FIRST, RETRY_MAX, Recovered, backoff,
-        closed_block, detach, recover, take_utf8, take_write_chunk, write_target_gone,
+        closed_block, detach, perform_reply, recover, take_utf8, take_write_chunk,
+        write_target_gone,
     };
 
     fn snapshot_header() -> Vec<u8> {
@@ -3031,5 +3095,174 @@ mod tests {
 
         drop(ctrl);
         server_task.await.unwrap();
+    }
+
+    async fn spawn_perform_server() -> (ServerAddress, tokio::task::JoinHandle<Vec<Value>>) {
+        let (listener, address) = bind_tcp().await;
+
+        let server = tokio::spawn(async move {
+            let (ctrl_tcp, _) = listener.accept().await.unwrap();
+            let mut ctrl_ws = accept_ws(ctrl_tcp).await;
+            let _ = handshake_control(&mut ctrl_ws, Some("tok-1")).await;
+
+            let data_task = tokio::spawn(async move {
+                let (data_tcp, _) = listener.accept().await.unwrap();
+                let mut data_ws = accept_ws(data_tcp).await;
+                let _hello = data_ws.next().await.unwrap().unwrap();
+                let mut welcome = vec![0u8; 32];
+                welcome[0] = 0x81;
+                welcome[1..17].copy_from_slice(&[9u8; 16]);
+                welcome[24..32].copy_from_slice(&42u64.to_le_bytes());
+                data_ws.send(Message::Binary(welcome.into())).await.unwrap();
+                data_ws
+            });
+
+            let mut replies = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ctrl_ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_str().unwrap_or("");
+                let method = req["method"].as_str().unwrap();
+                if method == "client.reply" {
+                    replies.push(req["payload"].clone());
+                }
+                let result = match method {
+                    "session.bootstrap" => json!({
+                        "client_id": "client:1",
+                        "selected_session": {
+                            "view": {
+                                "label": "work",
+                                "active_window_id": "window:1",
+                                "windows": [{
+                                    "window_id": "window:1",
+                                    "focused_block_id": "block:1",
+                                    "active_layer_id": "layer:1",
+                                    "layers": [{
+                                        "id": "layer:1",
+                                        "focused_block_id": "block:1",
+                                        "root": {"type": "block", "block_id": "block:1"}
+                                    }]
+                                }]
+                            }
+                        }
+                    }),
+                    "data.connect" => json!({
+                        "ticket": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 16])
+                    }),
+                    _ => json!({}),
+                };
+                ctrl_ws
+                    .send(Message::Text(
+                        json!({"type": "response", "id": id, "payload": result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                if method == "session.detach" {
+                    break;
+                }
+            }
+            let _data_ws = data_task.await.unwrap();
+            replies
+        });
+
+        (address, server)
+    }
+
+    fn url_open_request() -> Value {
+        json!({
+            "call_id": "1",
+            "action": "client.url.open",
+            "args": {"url": "https://example.com"}
+        })
+    }
+
+    #[test]
+    fn perform_reply_opens_a_url_and_answers_with_null() {
+        let opened = std::cell::RefCell::new(Vec::new());
+        let reply = perform_reply(&url_open_request(), |url| {
+            opened.borrow_mut().push(url.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*opened.borrow(), ["https://example.com"]);
+        assert_eq!(reply, json!({"call_id": "1", "result": null}));
+    }
+
+    #[test]
+    fn perform_reply_refuses_when_the_url_does_not_open() {
+        let reply =
+            perform_reply(&url_open_request(), |_| anyhow::bail!("no browser here")).unwrap();
+        assert_eq!(reply["error"]["code"], "refused");
+        assert_eq!(reply["error"]["message"], "no browser here");
+    }
+
+    #[test]
+    fn perform_reply_rejects_a_url_open_without_a_url() {
+        let reply = perform_reply(
+            &json!({"call_id": "2", "action": "client.url.open"}),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], "bad_request");
+    }
+
+    #[test]
+    fn perform_reply_declines_actions_zrex_cannot_perform() {
+        let request = json!({
+            "call_id": "3",
+            "action": "client.file.open",
+            "args": {"path": "/tmp/report.pdf"}
+        });
+        let reply = perform_reply(&request, |_| Ok(())).unwrap();
+        assert_eq!(reply["error"]["code"], "not_supported");
+        assert_eq!(
+            reply["error"]["message"],
+            "zrex cannot perform client.file.open"
+        );
+    }
+
+    #[test]
+    fn perform_reply_ignores_an_event_without_a_call_id() {
+        assert!(perform_reply(&json!({"action": "client.url.open"}), |_| Ok(())).is_none());
+    }
+
+    #[tokio::test]
+    async fn answers_perform_requests_zrex_cannot_handle() {
+        let (address, server) = spawn_perform_server().await;
+        let (mut ctrl, _events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Selectors(None, None),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+
+        attached
+            .event(
+                "client_perform_requested",
+                &json!({
+                    "call_id": "7",
+                    "action": "client.file.open",
+                    "args": {"path": "/tmp/report.pdf"},
+                    // The server never checked this name, and requests arrive
+                    // even for a session this client did not attach to.
+                    "session_id": "session:other",
+                    "block_id": "block:1"
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+
+        detach(&mut ctrl, &mut attached).await;
+        let replies = server.await.unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["call_id"], "7");
+        assert_eq!(replies[0]["error"]["code"], "not_supported");
     }
 }
