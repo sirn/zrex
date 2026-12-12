@@ -437,9 +437,10 @@ impl Control {
         Ok((id, rx))
     }
 
-    /// Fire-and-forget send for server-ordered methods such as `block.event`.
-    /// Block methods like `com.superlogical.terminal.write` run concurrently on
-    /// the server and must use `start_write` instead so writes stay ordered.
+    /// Fire-and-forget send, for methods whose answer nobody reads, such as
+    /// `block.event` and `client.reply`. Block methods like
+    /// `com.superlogical.terminal.write` run concurrently on the server and must
+    /// use `start_write` instead so writes stay ordered.
     pub fn post(&mut self, method: &str, payload: Value) -> Result<()> {
         let id = self.next_request_id()?;
         self.send_request(&id, method, payload)
