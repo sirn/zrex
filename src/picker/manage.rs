@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use tokio::time::{Duration, Instant, timeout_at};
 
 use super::model::ManageTarget;
-use super::render::Screen;
+use super::screen::Screen;
 use super::state::{Feedback, PickerState};
 use super::{DiscoveryOutcome, ServerDiscovery, discover_with_control, format_prefixed_error};
 use crate::config::{DISCOVERY_TIME, Server};

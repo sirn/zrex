@@ -1,6 +1,6 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::model::{ProgramState, SessionChoice, Target};
+use super::model::{ProgramState, Target};
 use crate::text::{prefix_to_columns, truncate_to_columns};
 
 const RIGHT_COLUMN_GAP: usize = 2;
@@ -20,12 +20,6 @@ pub(super) struct StyledSpan {
     pub(super) text: String,
     /// Starting char index in `Target::search_text()`, or `None` for a synthetic ellipsis.
     pub(super) search_offset: Option<usize>,
-}
-
-impl SessionChoice {
-    pub(super) fn styled_row(&self, columns: usize) -> Vec<StyledSpan> {
-        styled_label(&self.display_name(), columns)
-    }
 }
 
 pub(super) fn styled_server_row(server_name: &str, columns: usize) -> Vec<StyledSpan> {

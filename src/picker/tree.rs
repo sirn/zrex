@@ -147,7 +147,7 @@ pub(super) fn build_manage_tree_lines(choices: &[ManageChoice]) -> Vec<ManageTre
                     (ManageScope::Window(_), false) => "│  └─ ",
                     (ManageScope::Window(_), true) => "   └─ ",
                     (ManageScope::Block(_), false) => "│     └─ ",
-                    (ManageScope::Block(_), true) => "      └─ ",
+                    (ManageScope::Block(_), true) => "    └─ ",
                 };
                 lines.push(ManageTreeLine::Choice {
                     index: choice_idx,
@@ -214,24 +214,7 @@ mod tests {
     use crate::config::PickerLayout;
     use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
     use crate::picker::state::{PickerState, split_fixture, type_text};
-
-    fn strip_ansi(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let mut chars = input.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
+    use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
 
     fn tree_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
         let servers = vec!["local".to_owned(), "office".to_owned()];
@@ -275,11 +258,10 @@ mod tests {
 
         // Default layout is compact (flat rows).
         assert_eq!(state.layout, PickerLayout::Compact);
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 15, false).unwrap();
-        let compact = strip_ansi(&String::from_utf8(buf).unwrap());
+        let rows = render_text(&mut state, 100, 16);
+        let compact = rows.join("\n");
         assert!(compact.contains("[local] work / 1 zsh"));
-        assert!(!compact.contains("  ├─ work"));
+        assert!(!compact.contains("├─ work"));
 
         // Ctrl-V switches to tree layout.
         assert_eq!(
@@ -288,73 +270,48 @@ mod tests {
         );
         assert_eq!(state.layout, PickerLayout::Tree);
 
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 15, false).unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        let plain = strip_ansi(&raw);
+        let rows = render_rows(&mut state, 100, 16);
+        let plain = row_texts(&rows).join("\n");
 
         // Tree structure: host headers, session branches, and target leaves.
-        assert!(plain.contains("  [local]"));
-        assert!(plain.contains("  ├─ work"));
-        assert!(plain.contains("> │  ├─ 1 zsh — ~/dev/zrex"));
-        assert!(plain.contains("  │  └─ 2 nvim"));
-        assert!(plain.contains("  └─ infra"));
-        assert!(plain.contains("     └─ 1 ssh"));
-        assert!(plain.contains("  [office]"));
-        assert!(plain.contains("  └─ api"));
-        assert!(plain.contains("     └─ 1 cargo"));
+        assert!(plain.contains("[local]"));
+        assert!(plain.contains("├─ work"));
+        assert!(plain.contains("│  ├─ 1 zsh — ~/dev/zrex"));
+        assert!(row_selected(&rows, "│  ├─ 1 zsh"));
+        assert!(plain.contains("│  └─ 2 nvim"));
+        assert!(plain.contains("└─ infra"));
+        assert!(plain.contains("   └─ 1 ssh"));
+        assert!(plain.contains("[office]"));
+        assert!(plain.contains("└─ api"));
+        assert!(plain.contains("   └─ 1 cargo"));
         // Does not repeat "[host] session /" on leaf rows.
         assert!(!plain.contains("[local] work /"));
 
-        // Verify statuses are right-aligned flush to the right edge (width = columns - 1 = 99).
-        let mut rows_by_y: Vec<String> = vec![String::new(); 15];
-        let mut current_row = 0usize;
-        let mut chars = raw.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                let mut seq = String::new();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        if c == 'H'
-                            && let Some((row_str, _)) = seq.split_once(';')
-                            && let Ok(row_1based) = row_str.parse::<usize>()
-                        {
-                            current_row = row_1based.saturating_sub(1);
-                        }
-                        break;
-                    }
-                    seq.push(c);
-                }
-            } else if current_row < rows_by_y.len() {
-                rows_by_y[current_row].push(ch);
-            }
-        }
+        // Verify statuses are right-aligned flush against the list block's right border.
         for status in [
             "working claude",
             "blocked claude (permission)",
             "done codex",
         ] {
-            let line = rows_by_y
+            let line = rows
                 .iter()
+                .map(|row| &row.text)
                 .find(|line| line.contains(status))
                 .unwrap_or_else(|| panic!("missing status {status} in output: {plain}"));
             assert!(
-                line.ends_with(status),
-                "expected status at end of row: {line:?}"
+                line.ends_with(&format!("{status}│")),
+                "expected status flush against the right border: {line:?}"
             );
             assert_eq!(
                 line.width(),
-                99,
-                "expected right-aligned row width 99: {line:?}"
+                100,
+                "expected the row to span the frame: {line:?}"
             );
         }
 
         // Typing a fuzzy query switches to flat rows with full "[host] session /" context.
         type_text(&mut state, "cargo");
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 15, false).unwrap();
-        let filtered = strip_ansi(&String::from_utf8(buf).unwrap());
+        let filtered = render_text(&mut state, 100, 16).join("\n");
         assert!(filtered.contains("[office] api / 1 cargo"));
         assert!(!filtered.contains("└─ api"));
 
@@ -363,10 +320,8 @@ mod tests {
             state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 15, false).unwrap();
-        let unfiltered = strip_ansi(&String::from_utf8(buf).unwrap());
-        assert!(unfiltered.contains("  ├─ work"));
+        let unfiltered = render_text(&mut state, 100, 16).join("\n");
+        assert!(unfiltered.contains("├─ work"));
 
         // Agents view (Ctrl-G) uses the same tree layout with right-aligned status,
         // excluding non-agent targets and ordering highest-priority first.
@@ -374,18 +329,18 @@ mod tests {
             state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 15, false).unwrap();
-        let agents = strip_ansi(&String::from_utf8(buf).unwrap());
-        assert!(agents.contains("  [local]"));
-        assert!(agents.contains("  └─ work"));
-        assert!(agents.contains("     ├─ 2 nvim"));
-        assert!(agents.contains(">    └─ 1 zsh — ~/dev/zrex"));
+        let rows = render_rows(&mut state, 100, 16);
+        let agents = row_texts(&rows).join("\n");
+        assert!(agents.contains("[local]"));
+        assert!(agents.contains("└─ work"));
+        assert!(agents.contains("   ├─ 2 nvim"));
+        assert!(agents.contains("   └─ 1 zsh — ~/dev/zrex"));
+        assert!(row_selected(&rows, "└─ 1 zsh"));
         assert!(!agents.contains("infra"));
         assert!(!agents.contains("1 ssh"));
-        assert!(agents.contains("  [office]"));
-        assert!(agents.contains("  └─ api"));
-        assert!(agents.contains("     └─ 1 cargo"));
+        assert!(agents.contains("[office]"));
+        assert!(agents.contains("└─ api"));
+        assert!(agents.contains("   └─ 1 cargo"));
     }
 
     #[test]
@@ -394,10 +349,9 @@ mod tests {
         let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
         state.set_layout(PickerLayout::Tree);
 
-        // 6 rows total -> 1 prompt row + 5 list rows. Total tree lines = 9.
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 6, false).unwrap();
-        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        // Header, filter box, and footer leave 5 list rows in a 12-row frame.
+        // Total tree lines = 9.
+        let screen = render_text(&mut state, 80, 12).join("\n");
         assert!(screen.contains("[local]"));
         assert!(screen.contains("1 zsh"));
         assert!(!screen.contains("[office]"));
@@ -406,12 +360,12 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         }
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 6, false).unwrap();
-        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        let rows = render_rows(&mut state, 80, 12);
+        let screen = row_texts(&rows).join("\n");
         assert!(screen.contains("[office]"));
         assert!(screen.contains("└─ api"));
-        assert!(screen.contains(">    └─ 1 cargo"));
+        assert!(screen.contains("   └─ 1 cargo"));
+        assert!(row_selected(&rows, "└─ 1 cargo"));
         let scrolled_tree_first = state.attach_tree_first;
         assert!(scrolled_tree_first > 0);
 
@@ -423,17 +377,16 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
         }
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 6, false).unwrap();
-        let screen = strip_ansi(&String::from_utf8(buf).unwrap());
+        let rows = render_rows(&mut state, 80, 12);
+        let screen = row_texts(&rows).join("\n");
         assert!(screen.contains("[local]"));
         assert!(screen.contains("├─ work"));
-        assert!(screen.contains("> │  ├─ 1 zsh"));
+        assert!(screen.contains("│  ├─ 1 zsh"));
+        assert!(row_selected(&rows, "│  ├─ 1 zsh"));
 
         // Narrow and tiny terminals render cleanly without panicking.
-        for (cols, rows) in [(40, 4), (16, 3), (10, 3), (3, 2), (1, 1)] {
-            let mut buf = Vec::new();
-            state.render(&mut buf, cols, rows, true).unwrap();
+        for (cols, rows) in [(40, 8), (16, 7), (10, 3), (3, 2), (1, 1)] {
+            render_text(&mut state, cols, rows);
         }
     }
 
@@ -446,25 +399,28 @@ mod tests {
             state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 12, false).unwrap();
-        let compact = strip_ansi(&String::from_utf8(buf).unwrap());
-        assert!(compact.contains("> [local] work"));
-        assert!(!compact.contains("> ├─ work"));
+        let rows = render_rows(&mut state, 140, 16);
+        let compact = row_texts(&rows).join("\n");
+        // The dialog groups sessions under their host whatever the list layout
+        // behind it is doing; only the background list follows the layout toggle.
+        assert!(compact.contains("  [local]"));
+        assert!(row_selected(&rows, "├─ work"));
+        assert!(compact.contains("[local] work / 1 zsh"));
 
         assert_eq!(
             state.handle_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 12, false).unwrap();
-        let plain = strip_ansi(&String::from_utf8(buf).unwrap());
+        let rows = render_rows(&mut state, 140, 16);
+        let plain = row_texts(&rows).join("\n");
         assert!(plain.contains("  [local]"));
-        assert!(plain.contains("> ├─ work"));
+        assert!(plain.contains("  ├─ work"));
+        assert!(row_selected(&rows, "├─ work"));
         assert!(plain.contains("  └─ infra"));
         assert!(plain.contains("  [office]"));
         assert!(plain.contains("  └─ api"));
-        assert!(!plain.contains("> [local] work"));
+        // Tree rows drop the flat "[host] session /" prefix.
+        assert!(!plain.contains("[local] work /"));
 
         // 2. Kill (Ctrl-K) nests Session -> Window -> Block under [host] with right-aligned details.
         let (targets, sessions, servers) = split_fixture();
@@ -475,50 +431,32 @@ mod tests {
             state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 12, false).unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        let plain = strip_ansi(&raw);
+        let rows = render_rows(&mut state, 100, 16);
+        let plain = row_texts(&rows).join("\n");
         assert!(plain.contains("  [local]"));
         assert!(plain.contains("  ├─ Session  work"));
         assert!(plain.contains("  │  └─ Window   2 dev"));
-        assert!(plain.contains("> │     └─ Block    2.1 editor"));
+        assert!(plain.contains("  │     └─ Block    2.1 editor"));
+        assert!(row_selected(&rows, "└─ Block    2.1 editor"));
         assert!(plain.contains("  └─ Session  idle"));
 
-        // Details on Kill rows are right-aligned flush to width (columns - 1 = 99).
-        let mut rows_by_y: Vec<String> = vec![String::new(); 12];
-        let mut current_row = 0usize;
-        let mut chars = raw.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                let mut seq = String::new();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        if c == 'H'
-                            && let Some((row_str, _)) = seq.split_once(';')
-                            && let Ok(row_1based) = row_str.parse::<usize>()
-                        {
-                            current_row = row_1based.saturating_sub(1);
-                        }
-                        break;
-                    }
-                    seq.push(c);
-                }
-            } else if current_row < rows_by_y.len() {
-                rows_by_y[current_row].push(ch);
-            }
-        }
+        // Details on Kill rows are right-aligned flush against the dialog's right border.
         for detail in ["(2 windows, 3 blocks)", "(2 blocks)", "(no windows)"] {
-            let line = rows_by_y
+            let line = rows
                 .iter()
+                .map(|row| &row.text)
                 .find(|line| line.contains(detail))
                 .unwrap_or_else(|| panic!("missing detail {detail} in output: {plain}"));
-            assert!(line.ends_with(detail), "expected detail at end: {line:?}");
+            // The 72-column dialog is centred in the 100-column frame, so its right
+            // border sits at column 85 and the detail must end right before it.
+            let flush = format!("{detail}│");
+            let index = line.find(&flush).unwrap_or_else(|| {
+                panic!("missing detail flush against the dialog border: {line:?}")
+            });
             assert_eq!(
-                line.width(),
-                99,
-                "expected right-aligned width 99: {line:?}"
+                line[..index].width() + detail.width(),
+                85,
+                "expected the detail to end at the dialog right border: {line:?}"
             );
         }
 
@@ -528,13 +466,13 @@ mod tests {
             state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
             None
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 12, false).unwrap();
-        let rename = strip_ansi(&String::from_utf8(buf).unwrap());
+        let rows = render_rows(&mut state, 100, 16);
+        let rename = row_texts(&rows).join("\n");
         assert!(rename.contains("  [local]"));
         assert!(rename.contains("  ├─ Session  work"));
         assert!(rename.contains("  │  └─ Window   2 dev"));
-        assert!(rename.contains("> │     └─ Block    2.1 editor"));
+        assert!(rename.contains("  │     └─ Block    2.1 editor"));
+        assert!(row_selected(&rows, "└─ Block    2.1 editor"));
         assert!(rename.contains("  └─ Session  idle"));
     }
 }

@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthChar;
 
 use super::ServerDiscoveryEvent;
 use super::forwards::{ForwardsAction, ForwardsKeyResult, ForwardsView};
+use super::keys::{is_ctrl_c, is_detach_key, is_quit_key};
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
-use super::render::{is_ctrl_c, is_detach_key, is_quit_key};
 use crate::config::{DetachKey, PickerLayout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,10 +203,40 @@ pub(super) struct ManageChoice {
     pub(super) initial_label: String,
 }
 
+pub(super) const SCOPE_COLUMN_WIDTH: usize = 9;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AttachView {
     All,
     Agents,
+}
+
+impl AttachView {
+    /// Tabs in the order the bar draws them. The arrows, `Ctrl-G`, and the bar
+    /// itself all walk this list, so adding a tab needs no other wiring.
+    pub(super) const ORDER: [Self; 2] = [Self::All, Self::Agents];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "windows",
+            Self::Agents => "agents",
+        }
+    }
+
+    pub(super) fn position(self) -> usize {
+        Self::ORDER.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    /// Wraps, so `Left` on the first tab lands on the last and the reverse.
+    pub(super) fn step(self, forward: bool) -> Self {
+        let len = Self::ORDER.len();
+        let next = if forward {
+            (self.position() + 1) % len
+        } else {
+            (self.position() + len - 1) % len
+        };
+        Self::ORDER[next]
+    }
 }
 
 pub(super) enum Mode {
@@ -819,6 +849,14 @@ impl PickerState {
                     self.set_layout(self.layout.toggle());
                     None
                 }
+                (KeyCode::Left, _) => {
+                    self.set_view(self.view.step(false));
+                    None
+                }
+                (KeyCode::Right, _) => {
+                    self.set_view(self.view.step(true));
+                    None
+                }
                 (KeyCode::Enter, _) if !self.matches.is_empty() => {
                     Some(Outcome::Selected(Selection::Attach(
                         AttachSelection::Existing(self.matches[self.attach_selected].0),
@@ -1253,6 +1291,7 @@ pub(super) fn split_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) 
 mod tests {
     use super::*;
     use crate::picker::model::{ProgramState, test_target};
+    use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
 
     fn chars(text: &str) -> Vec<char> {
         text.chars().collect()
@@ -1495,9 +1534,7 @@ mod tests {
         assert!(matches!(state.mode, Mode::Attach));
 
         // Render empty state cleanly.
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
+        let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(screen.contains("No sessions yet"));
         assert!(screen.contains("Ctrl-N"));
 
@@ -1507,11 +1544,12 @@ mod tests {
             None
         );
         type_text(&mut state, "dev");
-        let mut new_buf = Vec::new();
-        state.render(&mut new_buf, 80, 10, false).unwrap();
-        let new_screen = String::from_utf8(new_buf).unwrap();
-        assert!(new_screen.contains("New session name on [local]"));
+        let rows = render_rows(&mut state, 80, 14);
+        let new_screen = row_texts(&rows).join("\n");
+        assert!(new_screen.contains("New session"));
+        assert!(new_screen.contains("  [local]"));
         assert!(new_screen.contains("dev"));
+        assert!(row_selected(&rows, "[local]"));
 
         assert_eq!(
             state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
@@ -1631,10 +1669,13 @@ mod tests {
             None
         );
 
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
-        assert!(screen.contains("Kill block?"));
+        let rows = render_text(&mut state, 100, 14);
+        let screen = rows.join("\n");
+        assert!(
+            rows[0].ends_with("kill"),
+            "expected the header to mark kill mode: {:?}",
+            rows[0]
+        );
         assert!(screen.contains("(2 windows, 3 blocks)"));
         assert!(screen.contains("(2 blocks)"));
         assert!(screen.contains("(no windows)"));
@@ -1852,7 +1893,7 @@ mod tests {
         assert_eq!(state.matches.len(), 1);
 
         // Detaching from [office] api clears the filter, focuses [office] api immediately,
-        // and renders a refreshing banner until discovery finishes.
+        // and shows a refreshing status row until discovery finishes.
         state.reset_after_attach(
             Some(FocusTarget {
                 server_name: "office".to_owned(),
@@ -1863,9 +1904,7 @@ mod tests {
         );
         assert_eq!(state.attach_input.text(), "");
         assert_eq!(state.matches.len(), 2);
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
+        let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(screen.contains("Refreshing…"));
 
         // When discovery finishes with a new server order (office moved to index 0),
@@ -1895,9 +1934,7 @@ mod tests {
             reordered_servers,
             None,
         );
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
+        let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(!screen.contains("Refreshing…"));
         assert_eq!(
             state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
@@ -1967,6 +2004,28 @@ mod tests {
     }
 
     #[test]
+    fn arrows_switch_tabs_and_wrap_at_both_ends() {
+        let (targets, sessions, servers) = agents_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        assert_eq!(state.view, AttachView::All);
+
+        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(state.view, AttachView::Agents);
+        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(state.view, AttachView::All);
+        assert_eq!(state.handle_key(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(state.view, AttachView::Agents);
+        assert_eq!(state.handle_key(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(state.view, AttachView::All);
+
+        // Arrow keys move tabs, not the text cursor, so a query survives.
+        type_text(&mut state, "api");
+        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(state.attach_input.text(), "api");
+        assert_eq!(state.attach_input.cursor, 3);
+    }
+
+    #[test]
     fn ctrl_g_filters_to_agents_sorted_by_status_priority_and_preserves_ctrl_a() {
         let (targets, sessions, servers) = agents_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
@@ -1982,11 +2041,10 @@ mod tests {
         let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
         assert_eq!(ordered, vec![6, 5, 4, 7, 3, 2, 1]);
 
-        // Agents prompt renders distinctly.
-        let mut buf = Vec::new();
-        state.render(&mut buf, 100, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
-        assert!(screen.contains("Agents ("));
+        // The tab bar lists both tabs.
+        let rows = render_text(&mut state, 100, 12);
+        assert!(rows[0].contains("windows"));
+        assert!(rows[0].contains("agents"));
 
         // Ctrl-A still moves cursor to start of query instead of toggling Agents.
         type_text(&mut state, "claude");
@@ -2109,11 +2167,9 @@ mod tests {
         );
         assert!(matches!(state.mode, Mode::Attach));
 
-        let mut buf = Vec::new();
-        state.render(&mut buf, 80, 10, false).unwrap();
-        let screen = String::from_utf8(buf).unwrap();
-        assert!(screen.contains("No active agents"));
-        assert!(screen.contains("Agents"));
+        let rows = render_text(&mut state, 80, 12);
+        assert!(rows.iter().any(|line| line.contains("No active agents")));
+        assert!(rows[0].contains("agents"));
 
         // Manage (rename) from Agents view returns to Agents view after Esc and refresh.
         let (targets, sessions, servers) = agents_fixture();

@@ -1,10 +1,13 @@
 mod forwards;
+mod keys;
 mod manage;
 mod model;
-mod render;
+mod screen;
 mod state;
 mod style;
+mod theme;
 mod tree;
+mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -28,9 +31,10 @@ use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
 
 use forwards::{ForwardsAction, ForwardsView, fetch_forwards_view, parse_custom_spec};
+use keys::take_queued_quit_key;
 use manage::{ManageOp, run_manage_op};
 use model::{SessionChoice, Target, label_or_id, status_summary, targets};
-use render::{RawModeGuard, Screen, take_queued_quit_key};
+use screen::{RawModeGuard, Screen};
 use state::{AttachSelection, Feedback, FocusTarget, Mode, PickerState, Selection, StepEvent};
 
 type PickerDiscoveryStream<'a> = DiscoveryStream<'a, ServerDiscovery>;
@@ -290,28 +294,6 @@ impl DiscoveryOutcome {
         self.choices = new_choices;
         warning
     }
-}
-
-fn format_warnings_summary(warnings: &[String]) -> Option<String> {
-    let first = warnings.first()?;
-    Some(match warnings.len() {
-        1 => first.clone(),
-        len => {
-            let rest = len - 1;
-            format!(
-                "{first} (and {rest} more server warning{})",
-                if rest == 1 { "" } else { "s" }
-            )
-        }
-    })
-}
-
-#[cfg(test)]
-fn discovery_warning_feedback(warnings: &[String]) -> Option<Feedback> {
-    format_warnings_summary(warnings).map(|text| Feedback {
-        text,
-        is_error: true,
-    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2053,6 +2035,13 @@ mod tests {
         assert_eq!(outcome.warnings.len(), 1);
         assert_eq!(outcome.unreachable_error(), "local: server is not running");
         assert!(!outcome.has_no_sources(loaded.has_configured_sources));
+    }
+
+    fn discovery_warning_feedback(warnings: &[String]) -> Option<Feedback> {
+        super::view::format_warnings(warnings).map(|text| Feedback {
+            text,
+            is_error: true,
+        })
     }
 
     #[test]
