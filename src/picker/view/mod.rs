@@ -260,7 +260,13 @@ fn input_context(state: &PickerState) -> (String, Option<&TextInput>) {
         // The dialog draws its own input row, so the filter box only labels it.
         Mode::NewSession { .. } => ("Enter a name, or accept the default".to_owned(), None),
         Mode::NewWindow { .. } => ("Enter a name, or accept the default".to_owned(), None),
-        Mode::Rename { .. } => ("Edit the name, then press Enter".to_owned(), None),
+        Mode::Rename { input, .. } => {
+            if input.is_some() {
+                ("Type the new name, then press Enter".to_owned(), None)
+            } else {
+                ("Press Enter to rename the selection".to_owned(), None)
+            }
+        }
         Mode::Kill { .. } => ("Press Enter to kill the selection".to_owned(), None),
         Mode::Forwards(view) => match &view.custom_input {
             Some(input) => ("Forward spec: ".to_owned(), Some(input)),

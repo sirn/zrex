@@ -15,7 +15,6 @@ use super::super::tree::{
     scroll_first,
 };
 use super::rows;
-use crate::config::PickerLayout;
 
 pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: &Theme) {
     let columns = usize::from(modal_width(area)).saturating_sub(4);
@@ -23,7 +22,6 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
         mode,
         servers,
         sessions,
-        layout,
         ..
     } = state;
     match mode {
@@ -123,30 +121,55 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
             selected,
             first,
             input,
-            ..
-        } => {
-            let (lines, selected_line, anchor) =
-                manage_lines(choices, *selected, *layout, columns, theme);
-            dialog(
-                f,
-                area,
-                theme,
-                "Rename",
-                lines,
-                selected_line,
-                anchor,
-                first,
-                Some(("Name: ", input)),
-                "Enter rename · ↑↓ select · Esc cancel",
-            );
-        }
+        } => match input {
+            // Step two is its own dialog: the picked scope alone above the name
+            // box, so the list cannot be mistaken for still being navigable.
+            Some(input) => {
+                let choice = &choices[*selected];
+                let scope = choice.target.scope.label().to_lowercase();
+                let lines = vec![rows::line(
+                    &styled_scope_row(&manage_tag(choice), &choice.display, "", columns),
+                    &[],
+                    false,
+                    columns,
+                    theme,
+                )];
+                dialog(
+                    f,
+                    area,
+                    theme,
+                    &format!("Rename {scope}"),
+                    lines,
+                    0,
+                    None,
+                    first,
+                    Some(("Name: ", input)),
+                    "Enter rename · Esc back",
+                );
+            }
+            None => {
+                let (lines, selected_line, anchor) =
+                    manage_lines(choices, *selected, columns, theme);
+                dialog(
+                    f,
+                    area,
+                    theme,
+                    "Rename",
+                    lines,
+                    selected_line,
+                    anchor,
+                    first,
+                    None,
+                    "Enter name · ↑↓ select · Esc cancel",
+                );
+            }
+        },
         Mode::Kill {
             choices,
             selected,
             first,
         } => {
-            let (lines, selected_line, anchor) =
-                manage_lines(choices, *selected, *layout, columns, theme);
+            let (lines, selected_line, anchor) = manage_lines(choices, *selected, columns, theme);
             dialog(
                 f,
                 area,
@@ -164,33 +187,28 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
     }
 }
 
+/// The scope word, padded so the rows below it line up whatever the mix of
+/// sessions, windows and blocks in the list.
+fn manage_tag(choice: &ManageChoice) -> String {
+    format!(
+        "{:<width$}",
+        choice.target.scope.label(),
+        width = super::super::state::SCOPE_COLUMN_WIDTH
+    )
+}
+
+/// Managing always reads as a tree, whichever layout the list behind it uses:
+/// the choice is about which level of the hierarchy to touch, and a flat list
+/// of scopes hides that.
 fn manage_lines(
     choices: &[ManageChoice],
     selected: usize,
-    layout: PickerLayout,
     columns: usize,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, usize, Option<usize>) {
     let mut lines = Vec::new();
     let mut selected_line = 0;
     let mut anchor = None;
-    if layout == PickerLayout::Compact {
-        for (index, choice) in choices.iter().enumerate() {
-            let active = index == selected;
-            if active {
-                selected_line = index;
-            }
-            let tag = format!(
-                "{:<width$}",
-                choice.target.scope.label(),
-                width = super::super::state::SCOPE_COLUMN_WIDTH
-            );
-            let spans = styled_scope_row(&tag, &choice.display, &choice.detail, columns);
-            lines.push(rows::line(&spans, &[], active, columns, theme));
-        }
-        return (lines, selected_line, None);
-    }
-
     for (line_index, entry) in build_manage_tree_lines(choices).iter().enumerate() {
         match entry {
             ManageTreeLine::Host { name } => {
@@ -209,14 +227,9 @@ fn manage_lines(
                     selected_line = line_index;
                 }
                 let choice = &choices[*index];
-                let tag = format!(
-                    "{:<width$}",
-                    choice.target.scope.label(),
-                    width = super::super::state::SCOPE_COLUMN_WIDTH
-                );
                 let spans = styled_tree_manage_row(
                     prefix,
-                    &tag,
+                    &manage_tag(choice),
                     &choice.leaf_label,
                     &choice.detail,
                     columns,

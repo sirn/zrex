@@ -252,12 +252,14 @@ pub(super) enum Mode {
         first: usize,
         input: TextInput,
     },
+    /// Two steps: the tree of scopes to pick from, then the name itself.
+    /// `input` is `Some` while the name box is open, and the list keeps its
+    /// selection underneath so Esc can step back to it.
     Rename {
         choices: Vec<ManageChoice>,
         selected: usize,
         first: usize,
-        input: TextInput,
-        dirty: bool,
+        input: Option<TextInput>,
     },
     Kill {
         choices: Vec<ManageChoice>,
@@ -898,13 +900,11 @@ impl PickerState {
                 }
                 (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                     if let Some((choices, selected)) = self.build_manage_choices(false) {
-                        let input = TextInput::from_text(&choices[selected].initial_label);
                         self.mode = Mode::Rename {
                             choices,
                             selected,
                             first: 0,
-                            input,
-                            dirty: false,
+                            input: None,
                         };
                     }
                     None
@@ -1024,61 +1024,48 @@ impl PickerState {
             Mode::Rename {
                 choices,
                 selected,
-                first,
                 input,
-                dirty,
+                ..
             } => match (code, modifiers) {
                 (KeyCode::Esc, _) => {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                    self.layout = self.layout.toggle();
-                    *first = 0;
-                    None
-                }
-                (KeyCode::Enter, _) => {
-                    if !*dirty {
+                    if input.is_some() {
+                        *input = None;
+                    } else {
                         self.mode = Mode::Attach;
-                        return None;
-                    }
-                    let target = choices[*selected].target.clone();
-                    let label = input.text().trim().to_owned();
-                    Some(Outcome::Selected(Selection::Rename { target, label }))
-                }
-                (KeyCode::Up | KeyCode::BackTab, _) if choices.len() > 1 => {
-                    step_selection(selected, choices.len(), false);
-                    if !*dirty {
-                        *input = TextInput::from_text(&choices[*selected].initial_label);
                     }
                     None
                 }
-                (KeyCode::Down | KeyCode::Tab, _) if choices.len() > 1 => {
-                    step_selection(selected, choices.len(), true);
-                    if !*dirty {
-                        *input = TextInput::from_text(&choices[*selected].initial_label);
+                (KeyCode::Enter, _) => match input {
+                    Some(input) => {
+                        let target = choices[*selected].target.clone();
+                        let label = input.text().trim().to_owned();
+                        Some(Outcome::Selected(Selection::Rename { target, label }))
                     }
+                    None => {
+                        *input = Some(TextInput::from_text(&choices[*selected].initial_label));
+                        None
+                    }
+                },
+                (KeyCode::Up | KeyCode::BackTab, _) if input.is_none() && choices.len() > 1 => {
+                    step_selection(selected, choices.len(), false);
+                    None
+                }
+                (KeyCode::Down | KeyCode::Tab, _) if input.is_none() && choices.len() > 1 => {
+                    step_selection(selected, choices.len(), true);
                     None
                 }
                 _ => {
-                    if input.handle_key(code, modifiers) == EditOutcome::Changed {
-                        *dirty = true;
+                    if let Some(input) = input {
+                        input.handle_key(code, modifiers);
                     }
                     None
                 }
             },
             Mode::Kill {
-                choices,
-                selected,
-                first,
+                choices, selected, ..
             } => match (code, modifiers) {
                 (KeyCode::Esc, _) => {
                     self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                    self.layout = self.layout.toggle();
-                    *first = 0;
                     None
                 }
                 (KeyCode::Char('n' | 'N'), mods)
@@ -1606,67 +1593,74 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_r_renames_session_window_or_block_with_prefill_and_reset() {
+    fn ctrl_r_picks_a_scope_then_asks_for_the_new_name() {
         let (targets, sessions, servers) = split_fixture();
         let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
 
-        // Single-block window defaults to Window scope with empty pre-fill for default label.
+        // Step one is a tree of scopes with no name box, whichever layout the
+        // list behind it uses.
         assert_eq!(
             state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
             None
         );
-        // Pressing Enter untouched is a no-op and returns to Attach.
-        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
+        let screen = render_text(&mut state, 100, 18).join("\n");
+        assert!(screen.contains("[local]"), "{screen}");
+        assert!(screen.contains("Enter name"), "{screen}");
+        assert!(!screen.contains("Name:"), "{screen}");
+        // Esc leaves the list without renaming anything.
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert!(matches!(state.mode, Mode::Attach));
 
-        // Open Rename on split row 2.1 (custom window "dev", custom block "editor").
-        // Split rows default to Block scope, pre-filled with "editor".
+        // Split row 2.1 defaults to Block scope; Up moves to its Window ("dev")
+        // without opening the name box.
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
             state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
             None
         );
-        // Before editing, Up moves to Window ("dev") and updates the input pre-fill.
         assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
-        // Clear with Ctrl-U to restore default label, then press Enter.
-        assert_eq!(
-            state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-            None
-        );
-        assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Rename {
-                target: ManageTarget {
-                    server_index: 0,
-                    session_id: "session:1".to_owned(),
-                    scope: ManageScope::Window("window:2".to_owned()),
-                },
-                label: String::new(),
-            }))
-        );
+        assert!(matches!(state.mode, Mode::Rename { input: None, .. }));
 
-        // Editing sets dirty so switching scope preserves the typed text.
+        // Enter opens the second step, pre-filled from the picked scope.
+        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
+        let screen = render_text(&mut state, 100, 18).join("\n");
+        assert!(screen.contains("Rename window"), "{screen}");
+        assert!(screen.contains("Name: dev"), "{screen}");
+        assert!(screen.contains("Esc back"), "{screen}");
+        // The list is gone, so the arrows cannot move the scope under the name.
+        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+        assert!(matches!(state.mode, Mode::Rename { input: Some(_), .. }));
+
+        // Esc steps back to the list, and again cancels.
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert!(matches!(state.mode, Mode::Rename { input: None, .. }));
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert!(matches!(state.mode, Mode::Attach));
+
+        // Typing happens in the second step and is trimmed on the way out.
         let mut state = PickerState::new(targets, sessions, servers);
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
             state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
             None
         );
+        type_text(&mut state, "ignored");
+        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
+        let screen = render_text(&mut state, 100, 18).join("\n");
+        assert!(screen.contains("Rename block"), "{screen}");
+        assert!(screen.contains("Name: editor"), "{screen}");
         assert_eq!(
             state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
             None
         );
         type_text(&mut state, "  backend  ");
-        // Move to Session (index 0: Block 2 -> Up -> Window 1 -> Up -> Session 0).
-        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
-        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
         assert_eq!(
             state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
             Some(Outcome::Selected(Selection::Rename {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
-                    scope: ManageScope::Session,
+                    scope: ManageScope::Block("block:2".to_owned()),
                 },
                 label: "backend".to_owned(),
             }))
@@ -1695,6 +1689,10 @@ mod tests {
         assert!(screen.contains("(2 windows, 3 blocks)"));
         assert!(screen.contains("(2 blocks)"));
         assert!(screen.contains("(no windows)"));
+        // The list behind the dialog is compact, but the scopes still read as a
+        // tree: the choice is about which level of the hierarchy to kill.
+        assert_eq!(state.layout, PickerLayout::Compact);
+        assert!(screen.contains("└─ "), "{screen}");
 
         // 'n' backs out to Attach without killing.
         assert_eq!(
@@ -1772,6 +1770,7 @@ mod tests {
             state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
             None
         );
+        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
         assert_eq!(
             state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
             None
@@ -1789,7 +1788,10 @@ mod tests {
             }))
         );
 
+        // Two Escapes: out of the name box, then out of the scope list.
         assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert!(matches!(state.mode, Mode::Attach));
         assert_eq!(
             state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
             None
