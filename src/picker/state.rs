@@ -10,6 +10,7 @@ use super::forwards::{ForwardsAction, ForwardsKeyResult, ForwardsView};
 use super::keys::{is_ctrl_c, is_detach_key, is_quit_key};
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
 use crate::config::{DetachKey, PickerLayout};
+use crate::forward::tunnel::ForwardEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Feedback {
@@ -287,6 +288,9 @@ pub(super) struct PickerState {
     pub(super) loading: Vec<String>,
     pub(super) loading_is_refresh: bool,
     pub(super) active_forwards_count: usize,
+    /// Server-wide tunnels per host, as `(server_index, entry)`, for the rows
+    /// the list shows under each host.
+    pub(super) forwards: Vec<(usize, ForwardEntry)>,
     detach_key: DetachKey,
 }
 
@@ -318,6 +322,7 @@ impl PickerState {
             loading: Vec::new(),
             loading_is_refresh: false,
             active_forwards_count: 0,
+            forwards: Vec::new(),
             detach_key: DetachKey::default(),
         };
         state.recompute_matches();
@@ -363,6 +368,17 @@ impl PickerState {
 
     pub(super) fn set_active_forwards_count(&mut self, count: usize) {
         self.active_forwards_count = count;
+    }
+
+    pub(super) fn set_forwards(&mut self, forwards: Vec<(usize, ForwardEntry)>) {
+        self.forwards = forwards;
+    }
+
+    /// Drops a closed forward right away so the host rows stop listing it
+    /// before the next discovery pass reports the same thing.
+    pub(super) fn forget_forward(&mut self, block_id: &str) {
+        self.forwards
+            .retain(|(_, entry)| entry.block_id != block_id);
     }
 
     pub(super) fn set_feedback(&mut self, feedback: Feedback) {

@@ -377,6 +377,7 @@ mod tests {
                 ));
                 c
             },
+            forwards: Vec::new(),
             warnings: Vec::new(),
             attempted_any: true,
         };

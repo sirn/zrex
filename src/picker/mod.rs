@@ -25,7 +25,7 @@ use crate::discovery::{
 use crate::forward::browser;
 use crate::forward::spec::{Direction, Endpoint, ForwardSpec};
 use crate::forward::store::{ForwardLock, ForwardStore, PersistedForward};
-use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardRequest};
+use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardRequest, list_server_forwards};
 use crate::rex::{BlockRef, ServerAddress, control::Control, proto::ApiError};
 use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
@@ -45,6 +45,8 @@ struct DiscoveryOutcome {
     servers: Vec<Server>,
     sessions: Vec<SessionChoice>,
     choices: Vec<Target>,
+    /// Tunnels per host, reindexed alongside `choices` as servers come and go.
+    forwards: Vec<(usize, ForwardEntry)>,
     warnings: Vec<String>,
     attempted_any: bool,
 }
@@ -60,6 +62,7 @@ struct ServerDiscovery {
     sessions: Vec<(String, String)>,
     targets: Vec<Target>,
     missing_views: usize,
+    forwards: Vec<ForwardEntry>,
 }
 
 fn start_discovery(loaded: &LoadedServers) -> PickerDiscoveryStream<'static> {
@@ -90,9 +93,29 @@ where
         deadline,
         "discovery timed out",
         |server, mut ctrl, deadline| async move {
-            discover_with_control(&mut ctrl, &server, deadline).await
+            let mut discovery = discover_with_control(&mut ctrl, &server, deadline).await?;
+            discovery.forwards = discover_forwards(&mut ctrl, &server.name, deadline).await;
+            Ok(discovery)
         },
     )
+}
+
+/// Tunnels decorate the list, so a slow or failing query leaves the host
+/// without forward rows instead of failing discovery.
+async fn discover_forwards(
+    ctrl: &mut Control,
+    server_name: &str,
+    deadline: Instant,
+) -> Vec<ForwardEntry> {
+    match timeout_at(
+        deadline,
+        list_server_forwards(ctrl, Some(server_name), None),
+    )
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        _ => Vec::new(),
+    }
 }
 
 fn missing_views_warning(server_name: &str, missing_views: usize) -> Option<String> {
@@ -107,6 +130,7 @@ impl DiscoveryOutcome {
             servers: Vec::new(),
             sessions: Vec::new(),
             choices: Vec::new(),
+            forwards: Vec::new(),
             warnings: Vec::new(),
             attempted_any: false,
         }
@@ -155,6 +179,11 @@ impl DiscoveryOutcome {
                         target.server_index += 1;
                     }
                 }
+                for (index, _) in &mut self.forwards {
+                    if *index >= insert_idx {
+                        *index += 1;
+                    }
+                }
                 self.replace_server(insert_idx, discovery)
             }
         }
@@ -170,6 +199,7 @@ impl DiscoveryOutcome {
                 sessions: Vec::new(),
                 targets: Vec::new(),
                 missing_views: 0,
+                forwards: Vec::new(),
             },
         );
         self.server_slots.remove(remove_idx);
@@ -182,6 +212,11 @@ impl DiscoveryOutcome {
         for target in &mut self.choices {
             if target.server_index > remove_idx {
                 target.server_index -= 1;
+            }
+        }
+        for (index, _) in &mut self.forwards {
+            if *index > remove_idx {
+                *index -= 1;
             }
         }
         true
@@ -227,6 +262,7 @@ impl DiscoveryOutcome {
 
         let old_sessions = std::mem::take(&mut self.sessions);
         let old_choices = std::mem::take(&mut self.choices);
+        let replacement_forwards = discovery.forwards;
         let mut new_sessions = Vec::with_capacity(old_sessions.len() + discovery.sessions.len());
         let mut new_choices = Vec::with_capacity(old_choices.len() + discovery.targets.len());
 
@@ -292,6 +328,13 @@ impl DiscoveryOutcome {
 
         self.sessions = new_sessions;
         self.choices = new_choices;
+        self.forwards.retain(|(index, _)| *index != server_index);
+        self.forwards.extend(
+            replacement_forwards
+                .into_iter()
+                .map(|entry| (server_index, entry)),
+        );
+        self.forwards.sort_by_key(|(index, _)| *index);
         warning
     }
 }
@@ -424,6 +467,7 @@ fn apply_discovery_event(
         return;
     }
     let warning = outcome.apply_event(event);
+    state.set_forwards(outcome.forwards.clone());
     state.apply_server_update(
         outcome.choices.clone(),
         outcome.sessions.clone(),
@@ -1138,6 +1182,7 @@ async fn run_forwards_action(
                 screen.render_busy(state, "Stopping ssh-agent forward…")?;
                 let _ = forwards.manager.stop(&agent_block_id).await;
                 let _ = forwards.forget_closed(&server_name, &agent_block_id, None);
+                state.forget_forward(&agent_block_id);
                 refresh_forwards_view(
                     state,
                     server,
@@ -1289,6 +1334,9 @@ async fn run_forwards_action(
                 &forwards.manager,
             )
             .await;
+            if !feedback.is_error {
+                state.forget_forward(&fwd_block_id);
+            }
             state.set_feedback(feedback);
         }
         ForwardsAction::Refresh => {
@@ -1517,6 +1565,7 @@ async fn discover_with_control(
             .flat_map(|(_, targets)| targets)
             .collect(),
         missing_views,
+        forwards: Vec::new(),
     })
 }
 
@@ -2269,6 +2318,7 @@ mod tests {
                 "session:1",
                 "block:1",
             )],
+            forwards: Vec::new(),
             warnings: Vec::new(),
             attempted_any: true,
         };
@@ -2326,6 +2376,7 @@ mod tests {
                             test_target(0, 1, "[local] fresh / 1 zsh", "session:2", "block:2"),
                         ],
                         missing_views: 0,
+                        forwards: Vec::new(),
                     },
                 },
             },
@@ -2460,7 +2511,6 @@ mod tests {
         assert!(stream.next().await.is_none());
         slow_task.abort();
     }
-
     #[test]
     fn discovery_outcome_maintains_canonical_order_and_removes_timed_out_servers() {
         let mut outcome = DiscoveryOutcome::empty();
@@ -2477,6 +2527,7 @@ mod tests {
                     sessions: vec![("s:beta".to_owned(), "b".to_owned())],
                     targets: vec![test_target(0, 0, "[beta] b / 1 zsh", "s:beta", "b:beta")],
                     missing_views: 0,
+                    forwards: Vec::new(),
                 },
             },
         });
@@ -2491,6 +2542,7 @@ mod tests {
                     sessions: vec![("s:local".to_owned(), "l".to_owned())],
                     targets: vec![test_target(0, 0, "[local] l / 1 zsh", "s:local", "b:local")],
                     missing_views: 0,
+                    forwards: Vec::new(),
                 },
             },
         });
@@ -2505,6 +2557,7 @@ mod tests {
                     sessions: vec![("s:alpha".to_owned(), "a".to_owned())],
                     targets: vec![test_target(0, 0, "[alpha] a / 1 zsh", "s:alpha", "b:alpha")],
                     missing_views: 0,
+                    forwards: Vec::new(),
                 },
             },
         });
@@ -2602,6 +2655,7 @@ mod tests {
                                 .with_status(ProgramState::Working, "working claude"),
                         ],
                         missing_views: 0,
+                        forwards: Vec::new(),
                     },
                 },
             },
@@ -2646,6 +2700,7 @@ mod tests {
                                 .with_status(ProgramState::Done, "done claude"),
                         ],
                         missing_views: 0,
+                        forwards: Vec::new(),
                     },
                 },
             },

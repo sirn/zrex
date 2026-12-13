@@ -1,5 +1,6 @@
 use super::model::{ManageScope, SessionChoice, Target};
 use super::state::ManageChoice;
+use crate::forward::tunnel::ForwardEntry;
 
 pub(super) enum TreeLine {
     Host {
@@ -14,6 +15,12 @@ pub(super) enum TreeLine {
         target_index: usize,
         prefix: &'static str,
     },
+    /// A tunnel owned by the host, listed after its sessions. `entry_index`
+    /// points into the forwards slice the tree was built from.
+    Forward {
+        entry_index: usize,
+        prefix: &'static str,
+    },
 }
 
 pub(super) fn build_tree_lines(
@@ -21,6 +28,7 @@ pub(super) fn build_tree_lines(
     targets: &[Target],
     sessions: &[SessionChoice],
     servers: &[String],
+    forwards: &[(usize, ForwardEntry)],
 ) -> Vec<TreeLine> {
     let mut lines = Vec::new();
     let mut i = 0;
@@ -33,6 +41,14 @@ pub(super) fn build_tree_lines(
         let host_end = i;
         let host_name = servers.get(server_index).cloned().unwrap_or_default();
         lines.push(TreeLine::Host { name: host_name });
+        // Forwards belong to the host, not to a session, so they hang off the
+        // host row and push the last session connector up a level.
+        let host_forwards: Vec<usize> = forwards
+            .iter()
+            .enumerate()
+            .filter(|(_, (index, _))| *index == server_index)
+            .map(|(entry_index, _)| entry_index)
+            .collect();
 
         let mut j = host_start;
         while j < host_end {
@@ -42,7 +58,7 @@ pub(super) fn build_tree_lines(
                 j += 1;
             }
             let session_end = j;
-            let is_last_session = session_end == host_end;
+            let is_last_session = session_end == host_end && host_forwards.is_empty();
             let session_name = sessions
                 .get(session_index)
                 .map(|session| session.label.clone())
@@ -68,6 +84,18 @@ pub(super) fn build_tree_lines(
                     prefix,
                 });
             }
+        }
+
+        let last_forward = host_forwards.len().saturating_sub(1);
+        for (position, entry_index) in host_forwards.into_iter().enumerate() {
+            lines.push(TreeLine::Forward {
+                entry_index,
+                prefix: if position == last_forward {
+                    "└─ "
+                } else {
+                    "├─ "
+                },
+            });
         }
     }
     lines
@@ -212,9 +240,11 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     use crate::config::PickerLayout;
+    use crate::forward::tunnel::{ForwardEntry, ForwardState};
     use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
     use crate::picker::state::{PickerState, split_fixture, type_text};
     use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
+    use crate::session::TunnelFlavor;
 
     fn tree_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
         let servers = vec!["local".to_owned(), "office".to_owned()];
@@ -249,6 +279,141 @@ mod tests {
                 .with_status(ProgramState::Done, "done codex"),
         ];
         (targets, sessions, servers)
+    }
+
+    fn forward_entry(listen: &str, connect: &str, flavor: TunnelFlavor) -> ForwardEntry {
+        ForwardEntry {
+            server: Some("local".to_owned()),
+            session_id: "session:1".to_owned(),
+            session_label: "work".to_owned(),
+            block_id: format!("block:{listen}"),
+            state: ForwardState::Active,
+            flavor,
+            ssh_agent: false,
+            client: None,
+            listen: Some(listen.to_owned()),
+            connect: Some(connect.to_owned()),
+            connections: 0,
+            owned_locally: false,
+        }
+    }
+
+    #[test]
+    fn forwards_are_listed_under_their_host_in_both_layouts() {
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        state.set_forwards(vec![
+            (
+                0,
+                forward_entry(":8080", "localhost:8080", TunnelFlavor::Dial),
+            ),
+            (
+                0,
+                forward_entry("localhost:5660", ":5660", TunnelFlavor::Listen),
+            ),
+            (
+                1,
+                forward_entry(":3000", "localhost:3000", TunnelFlavor::Dial),
+            ),
+        ]);
+
+        // Compact rows repeat the host prefix, the way flat window rows do.
+        let compact = render_text(&mut state, 100, 30).join("\n");
+        assert!(compact.contains("[local] -L :8080 -> localhost:8080"));
+        assert!(compact.contains("[local] -R localhost:5660 -> :5660"));
+        assert!(compact.contains("[office] -L :3000 -> localhost:3000"));
+
+        // The tree hangs them off the host after its sessions, so the last
+        // session connector is no longer the closing one.
+        state.set_layout(PickerLayout::Tree);
+        let rows = render_rows(&mut state, 100, 30);
+        let tree = row_texts(&rows).join("\n");
+        assert!(tree.contains("[local]"));
+        assert!(tree.contains("├─ infra"));
+        assert!(tree.contains("├─ -L :8080 -> localhost:8080"));
+        assert!(tree.contains("└─ -R localhost:5660 -> :5660"));
+        assert!(tree.contains("[office]"));
+        assert!(tree.contains("└─ -L :3000 -> localhost:3000"));
+        // Forwards are decoration: the selection stays on a window.
+        assert!(row_selected(&rows, "1 zsh"));
+        assert!(!row_selected(&rows, "-L :8080"));
+
+        // The agents tab is about agents, and a query is about windows, so both
+        // drop the forward rows.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None
+        );
+        let agents = render_text(&mut state, 100, 30).join("\n");
+        assert!(!agents.contains("-L :8080"));
+        assert!(!agents.contains("-R localhost:5660"));
+        assert_eq!(
+            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None
+        );
+        type_text(&mut state, "cargo");
+        let filtered = render_text(&mut state, 100, 30).join("\n");
+        assert!(!filtered.contains("-L :3000"));
+    }
+
+    #[test]
+    fn forgetting_a_forward_drops_its_row_in_both_layouts() {
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        state.set_forwards(vec![
+            (
+                0,
+                forward_entry(":8080", "localhost:8080", TunnelFlavor::Dial),
+            ),
+            (
+                0,
+                forward_entry("localhost:5660", ":5660", TunnelFlavor::Listen),
+            ),
+        ]);
+
+        state.forget_forward("block::8080");
+        let compact = render_text(&mut state, 100, 30).join("\n");
+        assert!(!compact.contains("-L :8080 -> localhost:8080"));
+        assert!(compact.contains("[local] -R localhost:5660 -> :5660"));
+
+        // The listener is now the host's last forward, so it takes the closing
+        // connector.
+        state.set_layout(PickerLayout::Tree);
+        let tree = row_texts(&render_rows(&mut state, 100, 30)).join("\n");
+        assert!(!tree.contains("-L :8080 -> localhost:8080"));
+        assert!(tree.contains("└─ -R localhost:5660 -> :5660"));
+    }
+
+    #[test]
+    fn forward_rows_are_dimmed_so_they_do_not_read_as_windows() {
+        use ratatui::style::Modifier;
+
+        use crate::picker::view::render_buffer;
+
+        let (targets, sessions, servers) = tree_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        state.set_forwards(vec![(
+            0,
+            forward_entry(":8080", "localhost:8080", TunnelFlavor::Dial),
+        )]);
+        let buffer = render_buffer(&mut state, 100, 30);
+        let signed = |needle: &str| {
+            let (width, height) = (buffer.area.width, buffer.area.height);
+            for y in 0..height {
+                let row: String = (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect();
+                if let Some(index) = row.find(needle) {
+                    let x = u16::try_from(row[..index].chars().count()).unwrap_or(0);
+                    return buffer[(x, y)].modifier;
+                }
+            }
+            panic!("missing {needle:?} in the frame");
+        };
+
+        // The tunnel recedes; the window label it sits under keeps full contrast.
+        assert!(signed("-L :8080").contains(Modifier::DIM));
+        assert!(!signed("1 zsh").contains(Modifier::DIM));
     }
 
     #[test]

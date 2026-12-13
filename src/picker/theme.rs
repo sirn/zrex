@@ -30,6 +30,7 @@ impl Theme {
             match role {
                 StyleRole::Server => self.foreground(Color::Cyan),
                 StyleRole::Label => Style::default(),
+                StyleRole::Forward => Style::default().add_modifier(Modifier::DIM),
                 StyleRole::Separator | StyleRole::Title => {
                     Style::default().add_modifier(Modifier::DIM)
                 }

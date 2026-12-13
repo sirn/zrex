@@ -2,13 +2,17 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::state::{AttachView, PickerState};
-use super::super::style::{styled_server_row, styled_tree_session_row};
+use super::super::style::{
+    StyleRole, StyledSpan, styled_forward_row, styled_server_row, styled_tree_session_row,
+};
 use super::super::theme::Theme;
 use super::super::tree::{TreeLine, build_tree_lines, scroll_tree_first};
 use super::rows;
 use crate::config::PickerLayout;
+use crate::forward::tunnel::ForwardEntry;
 
 pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: &Theme) {
     let block = Block::bordered()
@@ -53,18 +57,29 @@ fn build(
         )];
     }
 
-    let mut lines = build_tree_lines(
-        &state.matches,
-        &state.targets,
-        &state.sessions,
-        &state.servers,
-    );
+    // Forwards are host-level facts: they only make sense next to the windows
+    // tab, and a filtered list is about the windows that matched.
+    let mut lines = {
+        let forwards: &[(usize, ForwardEntry)] =
+            if state.view == AttachView::All && state.attach_input.text().is_empty() {
+                &state.forwards
+            } else {
+                &[]
+            };
+        build_tree_lines(
+            &state.matches,
+            &state.targets,
+            &state.sessions,
+            &state.servers,
+            forwards,
+        )
+    };
     // The tree layout is grouping by definition, so it keeps the headings; the
     // flat layout drops them because every row carries its own server and
     // session prefix instead.
     let nested = state.layout == PickerLayout::Tree && state.attach_input.text().is_empty();
     if !nested {
-        lines.retain(|line| matches!(line, TreeLine::Target { .. }));
+        lines.retain(|line| !matches!(line, TreeLine::Host { .. } | TreeLine::Session { .. }));
     }
     state.attach_tree_first = scroll_tree_first(
         state.attach_tree_first,
@@ -109,6 +124,33 @@ fn build(
                     columns,
                     theme,
                 )
+            }
+            TreeLine::Forward {
+                entry_index,
+                prefix,
+            } => {
+                let (server_index, entry) = &state.forwards[*entry_index];
+                let spans = if nested {
+                    let prefix_width = prefix.width();
+                    let mut spans = vec![StyledSpan {
+                        role: StyleRole::Separator,
+                        text: (*prefix).to_owned(),
+                        search_offset: None,
+                    }];
+                    spans.extend(styled_forward_row(
+                        None,
+                        entry,
+                        columns.saturating_sub(prefix_width),
+                    ));
+                    spans
+                } else {
+                    styled_forward_row(
+                        state.servers.get(*server_index).map(String::as_str),
+                        entry,
+                        columns,
+                    )
+                };
+                rows::line(&spans, &[], false, columns, theme)
             }
         });
     }
