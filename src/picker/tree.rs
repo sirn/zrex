@@ -187,53 +187,6 @@ pub(super) fn build_manage_tree_lines(choices: &[ManageChoice]) -> Vec<ManageTre
     lines
 }
 
-pub(super) fn scroll_tree_rows<T>(
-    mut first: usize,
-    lines: &[T],
-    visible: usize,
-    is_selectable: impl Fn(&T) -> bool,
-    is_selected: impl Fn(&T) -> bool,
-) -> usize {
-    if visible == 0 || lines.len() <= visible {
-        return 0;
-    }
-    let Some(sel_row) = lines.iter().position(is_selected) else {
-        return 0;
-    };
-    let mut group_start = sel_row;
-    while group_start > 0 && !is_selectable(&lines[group_start - 1]) {
-        group_start -= 1;
-    }
-    if sel_row >= first + visible {
-        first = (sel_row + 1).saturating_sub(visible);
-    }
-    if group_start < first {
-        first = group_start.max((sel_row + 1).saturating_sub(visible));
-    }
-    first.min(lines.len().saturating_sub(visible))
-}
-
-pub(super) fn scroll_tree_first(
-    first: usize,
-    lines: &[TreeLine],
-    selected_match: usize,
-    visible: usize,
-) -> usize {
-    scroll_tree_rows(
-        first,
-        lines,
-        visible,
-        |line| matches!(line, TreeLine::Target { .. }),
-        |line| matches!(line, TreeLine::Target { match_pos, .. } if *match_pos == selected_match),
-    )
-}
-
-pub(super) fn scroll_first(first: usize, selected: usize, visible: usize) -> usize {
-    first
-        .min(selected)
-        .max((selected + 1).saturating_sub(visible))
-}
-
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -531,12 +484,12 @@ mod tests {
         assert!(screen.contains("└─ api"));
         assert!(screen.contains("   └─ 1 cargo"));
         assert!(row_selected(&rows, "└─ 1 cargo"));
-        let scrolled_tree_first = state.attach_tree_first;
+        let scrolled_tree_first = state.attach_first;
         assert!(scrolled_tree_first > 0);
 
         // Background auto-refresh preserves tree scroll position without jumping back to 0.
         state.apply_server_update(targets, sessions, servers, None, false);
-        assert_eq!(state.attach_tree_first, scrolled_tree_first);
+        assert_eq!(state.attach_first, scrolled_tree_first);
 
         // Move back up to target 0: [local] and work headers scroll back into view.
         for _ in 0..3 {

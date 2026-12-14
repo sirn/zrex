@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use super::super::listing::{DialogListing, FIXED_DIALOG_ROWS, dialog_chrome, dialog_list_height};
 use super::super::state::{ManageChoice, Mode, PickerState, TextInput};
 use super::super::style::{
     styled_scope_row, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
@@ -12,25 +13,27 @@ use super::super::style::{
 use super::super::theme::Theme;
 use super::super::tree::{
     ManageTreeLine, SessionTreeLine, build_manage_tree_lines, build_session_tree_lines,
-    scroll_first,
 };
 use super::rows;
 
-pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: &Theme) {
+pub(super) fn render(
+    f: &mut Frame,
+    area: Rect,
+    state: &PickerState,
+    listing: &DialogListing,
+    theme: &Theme,
+) {
     let columns = usize::from(modal_width(area)).saturating_sub(4);
-    let PickerState {
-        mode,
-        servers,
-        sessions,
-        ..
-    } = state;
-    match mode {
+    let DialogListing { choices, first } = listing;
+    let first = *first;
+    match &state.mode {
         Mode::NewSession {
             server_index,
-            first,
             input,
+            ..
         } => {
-            let lines: Vec<Line<'static>> = servers
+            let lines: Vec<Line<'static>> = state
+                .servers
                 .iter()
                 .enumerate()
                 .map(|(index, name)| {
@@ -50,8 +53,6 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
                 theme,
                 "New session",
                 lines,
-                *server_index,
-                None,
                 first,
                 Some(("Name: ", input)),
                 "Enter create · Tab server · Esc cancel",
@@ -59,17 +60,14 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
         }
         Mode::NewWindow {
             session_index,
-            first,
             input,
+            ..
         } => {
             let mut lines = Vec::new();
-            let mut selected_line = 0;
-            let mut anchor = None;
-            if sessions.len() > 1 {
-                for (line_index, entry) in build_session_tree_lines(sessions).iter().enumerate() {
+            if state.sessions.len() > 1 {
+                for entry in &build_session_tree_lines(&state.sessions) {
                     match entry {
                         SessionTreeLine::Host { name } => {
-                            anchor = Some(line_index);
                             lines.push(rows::line(
                                 &styled_server_row(name, columns),
                                 &[],
@@ -84,9 +82,6 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
                             is_last,
                         } => {
                             let active = *index == *session_index;
-                            if active {
-                                selected_line = line_index;
-                            }
                             lines.push(rows::line(
                                 &styled_tree_session_row(name, *is_last, columns),
                                 &[],
@@ -98,10 +93,11 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
                     }
                 }
             } else {
-                lines.push(rows::hint(
+                let hint: [_; FIXED_DIALOG_ROWS] = [rows::hint(
                     "Type a window name, or press Enter for a default name",
                     theme,
-                ));
+                )];
+                lines.extend(hint);
             }
             dialog(
                 f,
@@ -109,25 +105,22 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
                 theme,
                 "New window",
                 lines,
-                selected_line,
-                anchor,
                 first,
                 Some(("Name: ", input)),
                 "Enter create · Tab session · Esc cancel",
             );
         }
         Mode::Rename {
-            choices,
-            selected,
-            first,
-            input,
+            selected, input, ..
         } => match input {
             // Step two is its own dialog: the picked scope alone above the name
             // box, so the list cannot be mistaken for still being navigable.
             Some(input) => {
-                let choice = &choices[*selected];
+                let Some(choice) = choices.get(*selected) else {
+                    return;
+                };
                 let scope = choice.target.scope.label().to_lowercase();
-                let lines = vec![rows::line(
+                let lines: [_; FIXED_DIALOG_ROWS] = [rows::line(
                     &styled_scope_row(&manage_tag(choice), &choice.display, "", columns),
                     &[],
                     false,
@@ -139,45 +132,34 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut PickerState, theme: 
                     area,
                     theme,
                     &format!("Rename {scope}"),
-                    lines,
-                    0,
-                    None,
+                    lines.into(),
                     first,
                     Some(("Name: ", input)),
                     "Enter rename · Esc back",
                 );
             }
             None => {
-                let (lines, selected_line, anchor) =
-                    manage_lines(choices, *selected, columns, theme);
+                let lines = manage_lines(choices, *selected, columns, theme);
                 dialog(
                     f,
                     area,
                     theme,
                     "Rename",
                     lines,
-                    selected_line,
-                    anchor,
                     first,
                     None,
                     "Enter name · ↑↓ select · Esc cancel",
                 );
             }
         },
-        Mode::Kill {
-            choices,
-            selected,
-            first,
-        } => {
-            let (lines, selected_line, anchor) = manage_lines(choices, *selected, columns, theme);
+        Mode::Kill { selected, .. } => {
+            let lines = manage_lines(choices, *selected, columns, theme);
             dialog(
                 f,
                 area,
                 theme,
                 "Kill",
                 lines,
-                selected_line,
-                anchor,
                 first,
                 None,
                 "Enter kill · ↑↓ select · Esc cancel",
@@ -205,14 +187,11 @@ fn manage_lines(
     selected: usize,
     columns: usize,
     theme: &Theme,
-) -> (Vec<Line<'static>>, usize, Option<usize>) {
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut selected_line = 0;
-    let mut anchor = None;
-    for (line_index, entry) in build_manage_tree_lines(choices).iter().enumerate() {
+    for entry in &build_manage_tree_lines(choices) {
         match entry {
             ManageTreeLine::Host { name } => {
-                anchor = Some(line_index);
                 lines.push(rows::line(
                     &styled_server_row(name, columns),
                     &[],
@@ -223,9 +202,6 @@ fn manage_lines(
             }
             ManageTreeLine::Choice { index, prefix } => {
                 let active = *index == selected;
-                if active {
-                    selected_line = line_index;
-                }
                 let choice = &choices[*index];
                 let spans = styled_tree_manage_row(
                     prefix,
@@ -238,7 +214,7 @@ fn manage_lines(
             }
         }
     }
-    (lines, selected_line, anchor)
+    lines
 }
 
 fn modal_width(area: Rect) -> u16 {
@@ -252,23 +228,16 @@ fn dialog(
     theme: &Theme,
     title: &str,
     lines: Vec<Line<'static>>,
-    selected: usize,
-    anchor: Option<usize>,
-    first: &mut usize,
+    first: usize,
     input: Option<(&str, &TextInput)>,
     hints: &str,
 ) {
-    let chrome = 2 + u16::from(input.is_some()) + 1;
-    if area.width < 16 || area.height < chrome + 1 {
+    let Some(body_height) = dialog_list_height(area, lines.len(), input.is_some()) else {
         return;
-    }
+    };
     dim(f, area);
     let width = modal_width(area);
-    let body_height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .min(area.height - chrome)
-        .max(1);
-    let height = body_height + chrome;
+    let height = body_height + dialog_chrome(input.is_some());
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height.saturating_sub(height)) / 2,
@@ -286,14 +255,6 @@ fn dialog(
     let inner = block.inner(rect);
     f.render_widget(block, rect);
 
-    let visible = usize::from(body_height);
-    *first = scroll_first(*first, selected, visible);
-    if let Some(anchor) = anchor
-        && anchor < *first
-    {
-        *first = anchor;
-    }
-    *first = (*first).min(lines.len().saturating_sub(visible));
     let mut y = inner.y;
     let body = Rect::new(inner.x, y, inner.width, body_height);
     f.render_widget(
@@ -301,8 +262,8 @@ fn dialog(
             lines
                 .into_iter()
                 .map(rows::inset)
-                .skip(*first)
-                .take(visible)
+                .skip(first)
+                .take(usize::from(body_height))
                 .collect::<Vec<_>>(),
         ),
         body,

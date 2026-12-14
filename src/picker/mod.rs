@@ -1,5 +1,6 @@
 mod forwards;
 mod keys;
+mod listing;
 mod manage;
 mod model;
 mod screen;
@@ -928,7 +929,8 @@ async fn open_forwards_mode(
         session_label,
         block_id.clone(),
     )));
-    screen.render_busy(state, "Loading forwards…")?;
+    state.set_busy("Loading forwards…");
+    screen.draw(state)?;
     let (entries, ports, error) = fetch_forwards_view(
         &server.address,
         &server_name,
@@ -940,6 +942,7 @@ async fn open_forwards_mode(
     if let Mode::Forwards(view) = &mut state.mode {
         view.apply_loaded(entries, ports, error);
     }
+    state.clear_busy();
     forwards.prune_finished();
     state.set_active_forwards_count(forwards.active_count());
     screen.drain_input()?;
@@ -1041,7 +1044,8 @@ async fn run_forwards_action(
             let request = ForwardRequest::LocalPreferPort(spec);
             let persisted =
                 PersistedForward::from_request(server_name.clone(), session_id.clone(), &request);
-            screen.render_busy(state, &format!("Forwarding port {}…", port.port))?;
+            state.set_busy(&format!("Forwarding port {}…", port.port));
+            screen.draw(state)?;
             match timeout(
                 FORWARDS_ACTION_TIMEOUT,
                 forwards.manager.start(
@@ -1118,7 +1122,8 @@ async fn run_forwards_action(
                     session_id.clone(),
                     &request,
                 );
-                screen.render_busy(state, "Starting forward…")?;
+                state.set_busy("Starting forward…");
+                screen.draw(state)?;
                 match timeout(
                     FORWARDS_ACTION_TIMEOUT,
                     forwards.manager.start(
@@ -1179,7 +1184,8 @@ async fn run_forwards_action(
         },
         ForwardsAction::ToggleSshAgent => {
             if let Some(agent_block_id) = existing_local_agent {
-                screen.render_busy(state, "Stopping ssh-agent forward…")?;
+                state.set_busy("Stopping ssh-agent forward…");
+                screen.draw(state)?;
                 let _ = forwards.manager.stop(&agent_block_id).await;
                 let _ = forwards.forget_closed(&server_name, &agent_block_id, None);
                 state.forget_forward(&agent_block_id);
@@ -1216,7 +1222,8 @@ async fn run_forwards_action(
                     session_id.clone(),
                     &request,
                 );
-                screen.render_busy(state, "Starting ssh-agent forward…")?;
+                state.set_busy("Starting ssh-agent forward…");
+                screen.draw(state)?;
                 match timeout(
                     FORWARDS_ACTION_TIMEOUT,
                     forwards.manager.start(
@@ -1270,7 +1277,8 @@ async fn run_forwards_action(
             session_id: fwd_session_id,
             block_id: fwd_block_id,
         } => {
-            screen.render_busy(state, "Closing forward…")?;
+            state.set_busy("Closing forward…");
+            screen.draw(state)?;
             let was_owned = forwards.manager.is_owned(&fwd_block_id);
             let feedback = if was_owned {
                 let _ = forwards.manager.stop(&fwd_block_id).await;
@@ -1340,7 +1348,8 @@ async fn run_forwards_action(
             state.set_feedback(feedback);
         }
         ForwardsAction::Refresh => {
-            screen.render_busy(state, "Refreshing forwards…")?;
+            state.set_busy("Refreshing forwards…");
+            screen.draw(state)?;
             refresh_forwards_view(
                 state,
                 server,
@@ -1353,6 +1362,7 @@ async fn run_forwards_action(
         }
     }
 
+    state.clear_busy();
     forwards.manager.prune_finished();
     state.set_active_forwards_count(forwards.manager.active_count());
     screen.drain_input()?;

@@ -9,7 +9,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use super::PickerDiscoveryStream;
-use super::state::{Feedback, PickerState, StepEvent};
+use super::state::{PickerState, StepEvent};
 use super::theme::Theme;
 use super::view;
 
@@ -52,10 +52,13 @@ impl Screen {
         })
     }
 
-    fn draw(&mut self, state: &mut PickerState) -> io::Result<()> {
+    pub(super) fn draw(&mut self, state: &mut PickerState) -> io::Result<()> {
         let theme = self.theme;
-        self.terminal
-            .draw(|frame| view::render(frame, state, &theme, None))?;
+        self.terminal.draw(|frame| {
+            if let Some(listing) = state.prepare(frame.area()) {
+                view::render(frame, state, &listing, &theme);
+            }
+        })?;
         Ok(())
     }
 
@@ -150,17 +153,6 @@ impl Screen {
                 }
             }
         }
-    }
-
-    pub(super) fn render_busy(&mut self, state: &mut PickerState, message: &str) -> io::Result<()> {
-        let feedback = Feedback {
-            text: message.to_owned(),
-            is_error: false,
-        };
-        let theme = self.theme;
-        self.terminal
-            .draw(|frame| view::render(frame, state, &theme, Some(&feedback)))?;
-        Ok(())
     }
 
     pub(super) fn drain_input(&mut self) -> io::Result<()> {

@@ -4,10 +4,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use super::super::forwards::ForwardsView;
+use super::super::listing::{ForwardsLine, ForwardsListing};
 use super::super::model::ProgramState;
 use super::super::style::{StyleRole, StyledSpan};
 use super::super::theme::Theme;
-use super::super::tree::scroll_tree_rows;
 use super::rows;
 use crate::forward::tunnel::{ForwardEntry, ForwardState};
 use crate::session::ListeningPort;
@@ -23,7 +23,13 @@ pub(super) const BINDINGS: &[(&str, &str)] = &[
     ("Esc", "back"),
 ];
 
-pub(super) fn render(f: &mut Frame, area: Rect, view: &mut ForwardsView, theme: &Theme) {
+pub(super) fn render(
+    f: &mut Frame,
+    area: Rect,
+    view: &ForwardsView,
+    listing: &ForwardsListing,
+    theme: &Theme,
+) {
     let title = Line::from(vec![
         Span::styled(" Forwards ", theme.heading()),
         Span::styled(format!("[{}] ", view.server_name), theme.accent()),
@@ -39,34 +45,30 @@ pub(super) fn render(f: &mut Frame, area: Rect, view: &mut ForwardsView, theme: 
     }
     let columns = usize::from(inner.width);
     let visible = usize::from(inner.height);
-    f.render_widget(Paragraph::new(build(view, columns, visible, theme)), inner);
+    let lines = build(view, listing, columns, visible, theme);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Borderless fallback for terminals too small for the framed layout.
-pub(super) fn render_bare(f: &mut Frame, area: Rect, view: &mut ForwardsView, theme: &Theme) {
+pub(super) fn render_bare(
+    f: &mut Frame,
+    area: Rect,
+    view: &ForwardsView,
+    listing: &ForwardsListing,
+    theme: &Theme,
+) {
     if area.height == 0 || area.width < 6 {
         return;
     }
     let columns = usize::from(area.width);
     let visible = usize::from(area.height);
-    f.render_widget(Paragraph::new(build(view, columns, visible, theme)), area);
-}
-
-enum ForwardsLine {
-    Header(&'static str),
-    Empty(&'static str),
-    Forward {
-        row_index: usize,
-        entry_index: usize,
-    },
-    Port {
-        row_index: usize,
-        port_index: usize,
-    },
+    let lines = build(view, listing, columns, visible, theme);
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn build(
-    view: &mut ForwardsView,
+    view: &ForwardsView,
+    listing: &ForwardsListing,
     columns: usize,
     visible: usize,
     theme: &Theme,
@@ -74,54 +76,10 @@ fn build(
     if view.loading {
         return vec![rows::hint("Loading forwards and listening ports…", theme)];
     }
-    let mut entries = vec![ForwardsLine::Header("Active Forwards")];
-    if view.forwards.is_empty() {
-        entries.push(ForwardsLine::Empty("No active forwards"));
-    } else {
-        for entry_index in 0..view.forwards.len() {
-            entries.push(ForwardsLine::Forward {
-                row_index: entry_index,
-                entry_index,
-            });
-        }
-    }
-    entries.push(ForwardsLine::Header("Listening Ports"));
-    if view.block_id.is_none() {
-        entries.push(ForwardsLine::Empty("No terminal selected"));
-    } else if view.ports.is_empty() {
-        entries.push(ForwardsLine::Empty("No listening TCP ports detected"));
-    } else {
-        for port_index in 0..view.ports.len() {
-            entries.push(ForwardsLine::Port {
-                row_index: view.forwards.len() + port_index,
-                port_index,
-            });
-        }
-    }
-
-    view.first = scroll_tree_rows(
-        view.first,
-        &entries,
-        visible,
-        |line| {
-            matches!(
-                line,
-                ForwardsLine::Forward { .. } | ForwardsLine::Port { .. }
-            )
-        },
-        |line| {
-            matches!(
-                line,
-                ForwardsLine::Forward { row_index, .. } | ForwardsLine::Port { row_index, .. }
-                    if *row_index == view.selected
-            )
-        },
-    );
-
-    let first = view.first;
-    entries
+    listing
+        .entries
         .iter()
-        .skip(first)
+        .skip(listing.first)
         .take(visible)
         .map(|entry| match entry {
             ForwardsLine::Header(title) => rows::line(

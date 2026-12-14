@@ -9,53 +9,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::state::{AttachView, Feedback, Mode, PickerState, TextInput};
+use super::listing::{FrameLayout, Listing};
+use super::state::{AttachView, Mode, PickerState, TextInput};
 use super::theme::Theme;
 
-pub(super) fn render(
-    f: &mut Frame,
-    state: &mut PickerState,
-    theme: &Theme,
-    status: Option<&Feedback>,
-) {
-    let area = f.area();
-    if area.width < 8 || area.height < 2 {
-        return;
-    }
-    let status = status_line(state, status);
-    // Below this size the frame keeps only the list and the footer so the
-    // picker still shows something instead of an empty screen.
-    let framed = area.height >= 8 && area.width >= 24;
-    let mut constraints = Vec::new();
-    if framed {
-        constraints.push(Constraint::Length(1));
-        constraints.push(Constraint::Length(3));
-    }
-    constraints.push(Constraint::Min(1));
-    if framed && status.is_some() {
-        constraints.push(Constraint::Length(1));
-    }
-    constraints.push(Constraint::Length(1));
-    let areas = Layout::vertical(constraints).split(area);
-    let mut next = 0;
-    let header = framed.then(|| {
-        let area = areas[next];
-        next += 1;
-        area
-    });
-    let filter = framed.then(|| {
-        let area = areas[next];
-        next += 1;
-        area
-    });
-    let body = areas[next];
-    next += 1;
-    let status_area = (framed && status.is_some()).then(|| {
-        let area = areas[next];
-        next += 1;
-        area
-    });
-    let footer = areas[next];
+pub(super) fn render(f: &mut Frame, state: &PickerState, listing: &Listing, theme: &Theme) {
+    let status = status_line(state);
+    let FrameLayout {
+        framed,
+        header,
+        filter,
+        body,
+        status: status_area,
+        footer,
+    } = listing.layout;
 
     if let Some(header) = header {
         render_header(f, header, state, theme);
@@ -64,31 +31,25 @@ pub(super) fn render(
         render_filter(f, filter, state, theme);
     }
 
-    let dialog_open = matches!(
-        state.mode,
-        Mode::NewSession { .. } | Mode::NewWindow { .. } | Mode::Rename { .. } | Mode::Kill { .. }
-    );
-    if matches!(state.mode, Mode::Forwards(_)) {
-        if let Mode::Forwards(view) = &mut state.mode {
-            if framed {
-                forwards::render(f, body, view, theme);
-            } else {
-                forwards::render_bare(f, body, view, theme);
-            }
+    if let (Mode::Forwards(view), Some(rows)) = (&state.mode, &listing.forwards) {
+        if framed {
+            forwards::render(f, body, view, rows, theme);
+        } else {
+            forwards::render_bare(f, body, view, rows, theme);
         }
     } else if framed {
-        attach::render(f, body, state, theme);
+        attach::render(f, body, state, listing, theme);
     } else {
-        attach::render_bare(f, body, state, theme);
+        attach::render_bare(f, body, state, listing, theme);
     }
-    if dialog_open {
-        dialog::render(f, body, state, theme);
+    if let Some(dialog) = &listing.dialog {
+        dialog::render(f, body, state, dialog, theme);
     }
 
     if let (Some((text, kind)), Some(area)) = (status, status_area) {
         render_status(f, area, &text, kind, theme);
     }
-    render_footer(f, footer, state, dialog_open, theme);
+    render_footer(f, footer, state, listing.dialog.is_some(), theme);
 }
 
 #[derive(Clone, Copy)]
@@ -97,11 +58,11 @@ enum StatusKind {
     Error,
 }
 
-fn status_line(
-    state: &PickerState,
-    override_status: Option<&Feedback>,
-) -> Option<(String, StatusKind)> {
-    if let Some(feedback) = override_status.or(state.feedback.as_ref()) {
+fn status_line(state: &PickerState) -> Option<(String, StatusKind)> {
+    if let Some(busy) = &state.busy {
+        return Some((one_line(busy), StatusKind::Info));
+    }
+    if let Some(feedback) = &state.feedback {
         return Some((
             one_line(&feedback.text),
             if feedback.is_error {
@@ -366,7 +327,11 @@ pub(super) fn render_buffer(
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     let theme = Theme::colored();
     terminal
-        .draw(|frame| render(frame, state, &theme, None))
+        .draw(|frame| {
+            if let Some(listing) = state.prepare(frame.area()) {
+                render(frame, state, &listing, &theme);
+            }
+        })
         .expect("draw frame");
     terminal.backend().buffer().clone()
 }
@@ -436,7 +401,7 @@ const ATTACH_BINDINGS: &[(&str, &str)] = &[
 mod tests {
     use super::super::state::sample_fixture;
     use super::{render_buffer, render_text};
-    use crate::picker::state::PickerState;
+    use crate::picker::state::{Feedback, PickerState};
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
 
@@ -485,6 +450,25 @@ mod tests {
         assert_eq!(buffer[(x - 1, y)].bg, Color::Reset, "strip hit the border");
         assert_eq!(buffer[(78, y)].bg, Color::DarkGray, "strip is short");
         assert!(!(0..80).any(|x| buffer[(x, y)].symbol() == ">"));
+    }
+
+    #[test]
+    fn busy_text_reaches_the_status_line() {
+        let (targets, sessions, servers) = sample_fixture();
+        let mut state = PickerState::new(targets, sessions, servers);
+        state.set_feedback(Feedback {
+            text: "Closed forward".to_owned(),
+            is_error: false,
+        });
+        state.set_busy("Starting forward…");
+        let text = render_text(&mut state, 100, 30).join("\n");
+        assert!(text.contains("Starting forward…"), "{text}");
+        assert!(!text.contains("Closed forward"), "{text}");
+
+        state.clear_busy();
+        let text = render_text(&mut state, 100, 30).join("\n");
+        assert!(!text.contains("Starting forward…"), "{text}");
+        assert!(text.contains("Closed forward"), "{text}");
     }
 
     #[test]

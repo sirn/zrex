@@ -20,7 +20,8 @@ pub(super) async fn run_manage_op(
     let ok_msg = op.ok_message();
     let err_prefix = op.err_prefix();
     let server_index = op.target().server_index;
-    screen.render_busy(state, &busy)?;
+    state.set_busy(&busy);
+    screen.draw(state)?;
     let applied = apply_manage(
         &outcome.servers[server_index],
         op,
@@ -29,6 +30,7 @@ pub(super) async fn run_manage_op(
     )
     .await;
     let feedback = finish_manage(outcome, server_index, applied, ok_msg, &err_prefix);
+    state.clear_busy();
     state.refresh(outcome.choices.clone(), outcome.sessions.clone(), feedback);
     screen.drain_input()?;
     Ok(())

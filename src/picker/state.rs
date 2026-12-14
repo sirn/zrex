@@ -1,13 +1,14 @@
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
 use super::ServerDiscoveryEvent;
 use super::forwards::{ForwardsAction, ForwardsKeyResult, ForwardsView};
 use super::keys::{is_ctrl_c, is_detach_key, is_quit_key};
+use super::listing::{self, Listing};
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
 use crate::config::{DetachKey, PickerLayout};
 use crate::forward::tunnel::ForwardEntry;
@@ -273,17 +274,19 @@ pub(super) struct PickerState {
     pub(super) targets: Vec<Target>,
     pub(super) sessions: Vec<SessionChoice>,
     pub(super) servers: Vec<String>,
-    labels: Vec<String>,
-    matcher: SkimMatcherV2,
+    pub(super) labels: Vec<String>,
+    pub(super) matcher: SkimMatcherV2,
     pub(super) attach_input: TextInput,
-    pub(super) matches: Vec<(usize, Vec<usize>)>,
+    /// Target index of each match, in list order.
+    pub(super) match_targets: Vec<usize>,
     pub(super) attach_selected: usize,
     pub(super) attach_first: usize,
-    pub(super) attach_tree_first: usize,
     pub(super) view: AttachView,
     pub(super) layout: PickerLayout,
     pub(super) mode: Mode,
     pub(super) feedback: Option<Feedback>,
+    /// What a running action is doing. It hides the feedback until cleared.
+    pub(super) busy: Option<String>,
     pub(super) discovery_warnings: Vec<String>,
     pending_focus: Option<FocusTarget>,
     pub(super) refreshing: bool,
@@ -310,14 +313,14 @@ impl PickerState {
             labels,
             matcher: SkimMatcherV2::default(),
             attach_input: TextInput::default(),
-            matches: Vec::new(),
+            match_targets: Vec::new(),
             attach_selected: 0,
             attach_first: 0,
-            attach_tree_first: 0,
             view: AttachView::All,
             layout: PickerLayout::default(),
             mode: Mode::Attach,
             feedback: None,
+            busy: None,
             discovery_warnings: Vec::new(),
             pending_focus: None,
             refreshing: false,
@@ -327,8 +330,33 @@ impl PickerState {
             forwards: Vec::new(),
             detach_key: DetachKey::default(),
         };
-        state.recompute_matches();
+        state.rematch();
         state
+    }
+
+    /// Derives the frame for `area` and keeps what later keys depend on: the
+    /// scroll origins and the matches the selection indexes into.
+    pub(super) fn prepare(&mut self, area: Rect) -> Option<Listing> {
+        let listing = Listing::of(self, area)?;
+        self.attach_first = listing.first;
+        self.match_targets = listing.matches.iter().map(|&(index, _)| index).collect();
+        match &mut self.mode {
+            Mode::NewSession { first, .. }
+            | Mode::NewWindow { first, .. }
+            | Mode::Rename { first, .. }
+            | Mode::Kill { first, .. } => {
+                if let Some(dialog) = &listing.dialog {
+                    *first = dialog.first;
+                }
+            }
+            Mode::Forwards(view) => {
+                if let Some(forwards) = &listing.forwards {
+                    view.first = forwards.first;
+                }
+            }
+            Mode::Attach => {}
+        }
+        Some(listing)
     }
 
     pub(super) fn set_detach_key(&mut self, detach_key: DetachKey) {
@@ -341,9 +369,9 @@ impl PickerState {
         }
         let prev = self.selected_identity();
         self.layout = layout;
-        self.recompute_matches();
+        self.rematch();
         if let Some((prev_server, prev_key)) = prev
-            && let Some(pos) = self.matches.iter().position(|&(index, _)| {
+            && let Some(pos) = self.match_targets.iter().position(|&index| {
                 let target = &self.targets[index];
                 self.is_on_server(target, &prev_server) && prev_key.matches_block(target)
             })
@@ -387,6 +415,14 @@ impl PickerState {
         self.feedback = Some(feedback);
     }
 
+    pub(super) fn set_busy(&mut self, message: &str) {
+        self.busy = Some(message.to_owned());
+    }
+
+    pub(super) fn clear_busy(&mut self) {
+        self.busy = None;
+    }
+
     /// Resets the picker after returning from an attached block: clears any
     /// prior filter query, returns to attach mode, focuses `focus` if it is
     /// already present (and remembers it until the user interacts so a
@@ -399,7 +435,7 @@ impl PickerState {
     ) {
         self.attach_input = TextInput::default();
         self.mode = Mode::Attach;
-        self.recompute_matches();
+        self.rematch();
         if let Some(target) = &focus
             && let Some(pos) = self.find_focus_target(target)
         {
@@ -473,7 +509,6 @@ impl PickerState {
         let prev = self.selected_identity();
         let prev_selected = self.attach_selected;
         let prev_first = self.attach_first;
-        let prev_tree_first = self.attach_tree_first;
 
         self.targets = targets;
         self.sessions = sessions;
@@ -481,9 +516,8 @@ impl PickerState {
             self.servers = servers;
         }
         self.labels = self.targets.iter().map(Target::search_text).collect();
-        self.recompute_matches();
+        self.rematch();
         self.attach_first = prev_first;
-        self.attach_tree_first = prev_tree_first;
 
         if let Some(focus) = self.pending_focus.as_ref()
             && let Some(pos) = self.find_focus_target(focus)
@@ -495,21 +529,21 @@ impl PickerState {
                 self.pending_focus = None;
             }
             if let Some((prev_server, prev_key)) = prev {
-                if let Some(pos) = self.matches.iter().position(|&(index, _)| {
+                if let Some(pos) = self.match_targets.iter().position(|&index| {
                     let target = &self.targets[index];
                     self.is_on_server(target, &prev_server) && prev_key.matches_block(target)
                 }) {
                     self.attach_selected = pos;
-                } else if let Some(pos) = self.matches.iter().position(|&(index, _)| {
+                } else if let Some(pos) = self.match_targets.iter().position(|&index| {
                     let target = &self.targets[index];
                     self.is_on_server(target, &prev_server) && prev_key.matches_window(target)
                 }) {
                     self.attach_selected = pos;
-                } else if !self.matches.is_empty() {
-                    self.attach_selected = prev_selected.min(self.matches.len() - 1);
+                } else if self.match_count() > 0 {
+                    self.attach_selected = prev_selected.min(self.match_count() - 1);
                 }
-            } else if !self.matches.is_empty() {
-                self.attach_selected = prev_selected.min(self.matches.len() - 1);
+            } else if self.match_count() > 0 {
+                self.attach_selected = prev_selected.min(self.match_count() - 1);
             }
         }
 
@@ -525,14 +559,14 @@ impl PickerState {
     }
 
     fn selected_identity(&self) -> Option<(String, TargetKey)> {
-        let &(index, _) = self.matches.get(self.attach_selected)?;
+        let &index = self.match_targets.get(self.attach_selected)?;
         let target = &self.targets[index];
         let server = self.servers.get(target.server_index)?.clone();
         Some((server, target.key()))
     }
 
     fn find_focus_target(&self, focus: &FocusTarget) -> Option<usize> {
-        self.matches.iter().position(|&(index, _)| {
+        self.match_targets.iter().position(|&index| {
             let target = &self.targets[index];
             self.is_on_server(target, &focus.server_name)
                 && target.session_id == focus.session_id
@@ -550,9 +584,9 @@ impl PickerState {
         }
         let prev = self.selected_identity();
         self.view = view;
-        self.recompute_matches();
+        self.rematch();
         if let Some((prev_server, prev_key)) = prev
-            && let Some(pos) = self.matches.iter().position(|&(index, _)| {
+            && let Some(pos) = self.match_targets.iter().position(|&index| {
                 let target = &self.targets[index];
                 self.is_on_server(target, &prev_server) && prev_key.matches_block(target)
             })
@@ -561,84 +595,48 @@ impl PickerState {
         }
     }
 
-    fn recompute_matches(&mut self) {
-        let pattern = self.attach_input.text();
-        let agents_only = self.view == AttachView::Agents;
-        let mut ranked: Vec<_> = self
-            .labels
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| !agents_only || self.targets[index].is_agent())
-            .filter_map(|(index, label)| {
-                self.matcher
-                    .fuzzy_indices(label, &pattern)
-                    .map(|(score, indices)| {
-                        let status_rank = if agents_only {
-                            self.targets[index].status_rank()
-                        } else {
-                            0
-                        };
-                        (Reverse(score), status_rank, index, indices)
-                    })
-            })
-            .collect();
-        if agents_only && self.layout == PickerLayout::Tree && pattern.is_empty() {
-            // Group by host and session for the tree view while floating the
-            // highest-priority host, session, and agent to the top.
-            let mut host_rank: HashMap<usize, u8> = HashMap::new();
-            let mut session_rank: HashMap<usize, u8> = HashMap::new();
-            for &(_, status_rank, index, _) in &ranked {
-                let target = &self.targets[index];
-                host_rank
-                    .entry(target.server_index)
-                    .and_modify(|rank| *rank = (*rank).min(status_rank))
-                    .or_insert(status_rank);
-                session_rank
-                    .entry(target.session_index)
-                    .and_modify(|rank| *rank = (*rank).min(status_rank))
-                    .or_insert(status_rank);
-            }
-            ranked.sort_unstable_by_key(|&(_, status_rank, index, _)| {
-                let target = &self.targets[index];
-                (
-                    host_rank[&target.server_index],
-                    target.server_index,
-                    session_rank[&target.session_index],
-                    target.session_index,
-                    status_rank,
-                    index,
-                )
-            });
-        } else {
-            ranked.sort_unstable_by_key(|&(score, status_rank, index, _)| {
-                (score, status_rank, index)
-            });
-        }
-        self.matches = ranked
+    /// Whether the frame must reserve a status row. The cases are the ones the
+    /// view's `status_line` has words for, so the two must change together.
+    pub(super) fn has_status(&self) -> bool {
+        self.busy.is_some()
+            || self.feedback.is_some()
+            || matches!(&self.mode, Mode::Forwards(view) if view.error.is_some())
+            || !self.discovery_warnings.is_empty()
+            || !self.loading.is_empty()
+            || self.refreshing
+    }
+
+    pub(super) fn match_count(&self) -> usize {
+        self.match_targets.len()
+    }
+
+    /// Matches again after the query, tab, layout, or data changed, and starts
+    /// the list over from the top.
+    fn rematch(&mut self) {
+        self.match_targets = listing::ranked_matches(self)
             .into_iter()
-            .map(|(_, _, index, indices)| (index, indices))
+            .map(|(index, _)| index)
             .collect();
         self.attach_selected = 0;
         self.attach_first = 0;
-        self.attach_tree_first = 0;
     }
 
     fn default_server_index(&self) -> usize {
-        self.matches
+        self.match_targets
             .get(self.attach_selected)
-            .map(|&(index, _)| self.targets[index].server_index)
+            .map(|&index| self.targets[index].server_index)
             .unwrap_or(0)
     }
 
     fn default_session_index(&self) -> usize {
-        self.matches
+        self.match_targets
             .get(self.attach_selected)
-            .map(|&(index, _)| self.targets[index].session_index)
+            .map(|&index| self.targets[index].session_index)
             .unwrap_or(0)
     }
 
     fn open_forwards_selection(&self) -> Option<Selection> {
-        if let Some(&(target_index, _)) = self.matches.get(self.attach_selected) {
+        if let Some(&target_index) = self.match_targets.get(self.attach_selected) {
             let target = &self.targets[target_index];
             let session_label = self
                 .sessions
@@ -673,7 +671,10 @@ impl PickerState {
         (windows.len(), blocks)
     }
 
-    fn build_manage_choices(&self, for_kill: bool) -> Option<(Vec<ManageChoice>, usize)> {
+    pub(super) fn build_manage_choices(
+        &self,
+        for_kill: bool,
+    ) -> Option<(Vec<ManageChoice>, usize)> {
         if self.sessions.is_empty() {
             return None;
         }
@@ -697,7 +698,7 @@ impl PickerState {
             return Some((choices, 0));
         }
 
-        let &(target_index, _) = self.matches.get(self.attach_selected)?;
+        let &target_index = self.match_targets.get(self.attach_selected)?;
         let target = &self.targets[target_index];
         let session = &self.sessions[target.session_index];
         let session_display = session.display_name();
@@ -875,9 +876,9 @@ impl PickerState {
                     self.set_view(self.view.step(true));
                     None
                 }
-                (KeyCode::Enter, _) if !self.matches.is_empty() => {
+                (KeyCode::Enter, _) if self.match_count() > 0 => {
                     Some(Outcome::Selected(Selection::Attach(
-                        AttachSelection::Existing(self.matches[self.attach_selected].0),
+                        AttachSelection::Existing(self.match_targets[self.attach_selected]),
                     )))
                 }
                 (KeyCode::Char('n'), KeyModifiers::CONTROL) if !self.servers.is_empty() => {
@@ -922,17 +923,19 @@ impl PickerState {
                 (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
                     self.open_forwards_selection().map(Outcome::Selected)
                 }
-                (KeyCode::Up | KeyCode::BackTab, _) if !self.matches.is_empty() => {
-                    step_selection(&mut self.attach_selected, self.matches.len(), false);
+                (KeyCode::Up | KeyCode::BackTab, _) if self.match_count() > 0 => {
+                    let count = self.match_count();
+                    step_selection(&mut self.attach_selected, count, false);
                     None
                 }
-                (KeyCode::Down | KeyCode::Tab, _) if !self.matches.is_empty() => {
-                    step_selection(&mut self.attach_selected, self.matches.len(), true);
+                (KeyCode::Down | KeyCode::Tab, _) if self.match_count() > 0 => {
+                    let count = self.match_count();
+                    step_selection(&mut self.attach_selected, count, true);
                     None
                 }
                 _ => {
                     if self.attach_input.handle_key(code, modifiers) == EditOutcome::Changed {
-                        self.recompute_matches();
+                        self.rematch();
                     }
                     None
                 }
@@ -1813,7 +1816,7 @@ mod tests {
         let (targets, sessions, servers) = split_fixture();
         let mut state = PickerState::new(targets.clone(), sessions.clone(), servers);
         type_text(&mut state, "dev");
-        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.match_count(), 2);
         // Select second match (block:3).
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
 
@@ -1908,7 +1911,7 @@ mod tests {
 
         // User filtered before attaching.
         type_text(&mut state, "api");
-        assert_eq!(state.matches.len(), 1);
+        assert_eq!(state.match_count(), 1);
 
         // Detaching from [office] api clears the filter, focuses [office] api immediately,
         // and shows a refreshing status row until discovery finishes.
@@ -1921,7 +1924,7 @@ mod tests {
             None,
         );
         assert_eq!(state.attach_input.text(), "");
-        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.match_count(), 2);
         let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(screen.contains("Refreshing…"));
 
@@ -2048,7 +2051,7 @@ mod tests {
         let (targets, sessions, servers) = agents_fixture();
         let mut state = PickerState::new(targets, sessions, servers);
 
-        assert_eq!(state.matches.len(), 8);
+        assert_eq!(state.match_count(), 8);
         assert_eq!(
             state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             None
@@ -2056,8 +2059,7 @@ mod tests {
         assert_eq!(state.view, AttachView::Agents);
 
         // Excludes plain zsh (0); sorts blocked(6), error(5), working(4, 7), done(3), idle(2), none(1).
-        let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![6, 5, 4, 7, 3, 2, 1]);
+        assert_eq!(state.match_targets, vec![6, 5, 4, 7, 3, 2, 1]);
 
         // The tab bar lists both tabs.
         let rows = render_text(&mut state, 100, 12);
@@ -2089,12 +2091,12 @@ mod tests {
         );
         // Move down to error agent (index 5).
         assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Esc from Agents returns to All view and keeps index 5 selected.
         assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert_eq!(state.view, AttachView::All);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Ctrl-G from All while highlighting an agent keeps it selected in Agents.
         assert_eq!(
@@ -2102,7 +2104,7 @@ mod tests {
             None
         );
         assert_eq!(state.view, AttachView::Agents);
-        assert_eq!(state.matches[state.attach_selected].0, 5);
+        assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Ctrl-G back to All, then Esc from All cancels the picker.
         assert_eq!(
@@ -2145,7 +2147,7 @@ mod tests {
         );
         assert_eq!(state.view, AttachView::Agents);
         assert_eq!(state.attach_input.text(), "");
-        assert_eq!(state.matches[state.attach_selected].0, 6);
+        assert_eq!(state.match_targets[state.attach_selected], 6);
 
         // Background refresh updates block:blk from blocked -> working; it stays in Agents view
         // and stays highlighted even though its sorted rank moved behind error (index 5).
@@ -2155,9 +2157,8 @@ mod tests {
             .with_status(ProgramState::Working, "working claude");
         state.apply_discovery(refreshed_targets, sessions, servers, None);
         assert_eq!(state.view, AttachView::Agents);
-        let ordered: Vec<usize> = state.matches.iter().map(|&(idx, _)| idx).collect();
-        assert_eq!(ordered, vec![5, 4, 6, 7, 3, 2, 1]);
-        assert_eq!(state.matches[state.attach_selected].0, 6);
+        assert_eq!(state.match_targets, vec![5, 4, 6, 7, 3, 2, 1]);
+        assert_eq!(state.match_targets[state.attach_selected], 6);
     }
 
     #[test]
@@ -2171,7 +2172,7 @@ mod tests {
             None
         );
         assert_eq!(state.view, AttachView::Agents);
-        assert!(state.matches.is_empty());
+        assert!(state.match_targets.is_empty());
         // Enter, Ctrl-R, Ctrl-K are no-ops when no agent row is available.
         assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
         assert_eq!(
