@@ -3,9 +3,11 @@
 
 use std::mem;
 
-use super::{App, DiscoveryMsg, Effect};
+use super::manage::reconcile_dialog_selection;
+use super::{App, DiscoveryMsg, Effect, Mode, NO_SERVER};
 use crate::config::Server;
 use crate::discovery::{DiscoveryEvent, ProbeOutcome};
+use crate::picker::listing::manage_choices;
 use crate::picker::model::SessionChoice;
 use crate::picker::{ServerDiscovery, missing_views_warning};
 use crate::text::clean_one_line;
@@ -39,12 +41,7 @@ pub(super) fn update_discovery(
             if !silent {
                 app.set_loading(pending, !app.initial_pass);
             }
-            if app.is_attach_mode() {
-                apply_discovery(app, event, still_loading) || !silent
-            } else {
-                app.pending_updates.push(event);
-                !silent
-            }
+            apply_discovery(app, event, still_loading) || !silent
         }
         DiscoveryMsg::Finished { .. } => {
             app.discovering = false;
@@ -82,36 +79,20 @@ pub(super) fn apply_discovery(
     true
 }
 
-/// Applies the results that waited for a dialog to close, because the dialog
-/// points into the list they change.
-pub(super) fn apply_pending(app: &mut App) -> bool {
-    if app.pending_updates.is_empty() || !app.is_attach_mode() {
-        return false;
-    }
-    let still_loading = app.discovering;
-    let mut changed = false;
-    for event in mem::take(&mut app.pending_updates) {
-        changed |= apply_discovery(app, event, still_loading);
-    }
-    changed
-}
-
 impl App {
     /// Starts a new pass. What an earlier one still sends is dropped.
     pub(in crate::picker) fn request_discovery(&mut self, silent: bool, effects: &mut Vec<Effect>) {
         self.supersede_discovery();
         self.discovery_silent = silent;
         self.discovering = true;
-        effects.push(Effect::Discover { silent });
+        effects.push(Effect::Discover);
     }
 
-    /// Drops what the current pass has yet to say, along with the results that
-    /// wait for a dialog: they can describe the servers as they were before a
-    /// change.
+    /// Drops what the current pass has yet to say: it can describe the servers
+    /// as they were before a change.
     fn supersede_discovery(&mut self) {
         self.discovery_epoch += 1;
         self.discovering = false;
-        self.pending_updates.clear();
     }
 
     /// An action the user asks for ends the first pass as such, and one that
@@ -130,7 +111,7 @@ impl App {
                 // The new pass lists the servers as the manage left them only
                 // because the runtime runs effects in order and finishes
                 // `Manage` before it starts `Discover`.
-                let rerun = self.discovering || !self.pending_updates.is_empty();
+                let rerun = self.discovering;
                 self.supersede_discovery();
                 if rerun {
                     self.request_discovery(self.discovery_silent, effects);
@@ -156,6 +137,62 @@ impl App {
             .map(|(_, entry)| entry.clone())
             .collect();
         self.replace_server(server_index, discovery);
+    }
+
+    /// Keeps an open dialog or tab on what it pointed at before the listed
+    /// servers changed. Indexes shift when a server comes or goes, and two
+    /// servers can use the same session id, so a stale index would name
+    /// another server's session. `old_servers` are the servers with their slots.
+    pub(super) fn follow_mode(
+        &mut self,
+        old_servers: &[(usize, Server)],
+        old_window_session: Option<SessionChoice>,
+    ) {
+        // The slot alone does not name a server: slot 0 holds whichever local
+        // one answers first.
+        let moved = |index: usize| {
+            let (slot, server) = old_servers.get(index)?;
+            let index = self.server_slots.binary_search(slot).ok()?;
+            (self.servers[index].address == server.address).then_some(index)
+        };
+        match &mut self.mode {
+            Mode::Attach => {}
+            Mode::NewSession { server, .. } => {
+                if self.servers.is_empty() {
+                    self.mode = Mode::Attach;
+                    return;
+                }
+                server.follow(moved(server.index), self.servers.len(), "Server");
+            }
+            Mode::NewWindow { session, .. } => {
+                if self.sessions.is_empty() {
+                    self.mode = Mode::Attach;
+                    return;
+                }
+                let same = old_window_session.and_then(|old| {
+                    let server_index = moved(old.server_index)?;
+                    self.sessions.iter().position(|choice| {
+                        choice.server_index == server_index && choice.session_id == old.session_id
+                    })
+                });
+                session.follow(same, self.sessions.len(), "Session");
+            }
+            Mode::Rename {
+                anchor, selected, ..
+            }
+            | Mode::Kill {
+                anchor, selected, ..
+            } => {
+                anchor.server_index = moved(anchor.server_index).unwrap_or(NO_SERVER);
+                let target = &mut selected.target;
+                target.server_index = moved(target.server_index).unwrap_or(NO_SERVER);
+                let choices = manage_choices(self);
+                reconcile_dialog_selection(self, &choices);
+            }
+            Mode::Forwards(view) => {
+                view.server_index = moved(view.server_index).unwrap_or(NO_SERVER);
+            }
+        }
     }
 
     /// Returns the warning the result raises, if any.
@@ -340,7 +377,10 @@ mod tests {
 
     use super::*;
     use crate::forward::tunnel::{ForwardEntry, ForwardState};
-    use crate::picker::app::{AttachOutcome, Feedback, FocusTarget, ManageResult, Msg, send_key};
+    use crate::picker::app::{
+        AttachOutcome, AttachSelection, Feedback, FocusTarget, ManageResult, Msg, send_key,
+        split_fixture, type_text,
+    };
     use crate::picker::model::{ProgramState, test_target};
     use crate::session::TunnelFlavor;
 
@@ -451,7 +491,8 @@ mod tests {
         for (next_pass, silent) in [(Msg::RefreshDue, true), (attached(), false)] {
             let mut app = app_fixture();
             let old = app.discovery_epoch;
-            assert_eq!(update(&mut app, next_pass), [Effect::Discover { silent }]);
+            assert_eq!(update(&mut app, next_pass), [Effect::Discover]);
+            assert_eq!(app.discovery_silent, silent);
             assert_ne!(app.discovery_epoch, old);
 
             server_result(&mut app, old, connected_event("theia"));
@@ -476,7 +517,7 @@ mod tests {
         );
 
         send_key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-        // This waits for the dialog to close.
+        // The pass is still running, so the kill has to run it again.
         server_result(
             &mut app,
             epoch,
@@ -484,12 +525,10 @@ mod tests {
         );
         let effects = send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::Manage(_), Effect::Discover { silent: true }]
-            ),
+            matches!(effects.as_slice(), [Effect::Manage(_), Effect::Discover]),
             "the pass runs again: {effects:?}"
         );
+        assert!(app.discovery_silent);
 
         update(
             &mut app,
@@ -635,24 +674,277 @@ mod tests {
     }
 
     #[test]
-    fn a_manage_runs_a_finished_pass_again_when_its_results_still_wait() {
+    fn results_that_land_behind_a_dialog_need_no_second_pass() {
         let mut app = app_fixture();
         app.request_discovery(true, &mut Vec::new());
         let epoch = app.discovery_epoch;
         server_result(&mut app, epoch, connected_event("office"));
         send_key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-        server_result(&mut app, epoch, connected_event("office"));
+        server_result(
+            &mut app,
+            epoch,
+            connected_blocks(0, "office", &["block:1", "block:2"]),
+        );
+        assert_eq!(blocks(&app), ["block:1", "block:2"]);
         update(&mut app, Msg::Discovery(DiscoveryMsg::Finished { epoch }));
         assert!(!app.discovering);
 
         let effects = send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::Manage(_), Effect::Discover { silent: true }]
-            ),
+            matches!(effects.as_slice(), [Effect::Manage(_)]),
             "{effects:?}"
         );
+    }
+
+    /// `office` in slot 1, with a dialog or tab that `key` opened on it. Every
+    /// server in these tests lists the same session and block ids.
+    fn opened_on_office(key: char) -> App {
+        let mut app = app_fixture();
+        apply_discovery(&mut app, connected_event_in(1, "office"), false);
+        send_key(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+        app
+    }
+
+    fn connected_event_in(slot: usize, name: &str) -> ServerDiscoveryEvent {
+        connected_blocks(slot, name, &["block:1"])
+    }
+
+    /// The index of the server that the open dialog or tab acts on.
+    fn mode_server(app: &App) -> usize {
+        match &app.mode {
+            Mode::NewSession { server, .. } => server.index,
+            Mode::NewWindow { session, .. } => app.sessions[session.index].server_index,
+            Mode::Rename { selected, .. } | Mode::Kill { selected, .. } => {
+                selected.target.server_index
+            }
+            Mode::Forwards(view) => view.server_index,
+            Mode::Attach => panic!("a dialog or tab is open"),
+        }
+    }
+
+    #[test]
+    fn dialogs_and_tabs_stay_on_their_server_when_indexes_shift() {
+        for key in ['n', 't', 'r', 'k', 'f'] {
+            let mut app = opened_on_office(key);
+            assert_eq!(mode_server(&app), 0, "Ctrl-{key}");
+            apply_discovery(&mut app, connected_event_in(0, "local"), false);
+            assert_eq!(mode_server(&app), 1, "Ctrl-{key}: a server above appeared");
+            apply_discovery(&mut app, skipped(0), false);
+            assert_eq!(mode_server(&app), 0, "Ctrl-{key}: it went away");
+        }
+    }
+
+    #[test]
+    fn a_dialog_whose_server_is_gone_acts_on_no_other_server() {
+        for key in ['r', 'k'] {
+            let mut app = opened_on_office(key);
+            apply_discovery(&mut app, connected_event_in(0, "local"), false);
+            apply_discovery(&mut app, skipped(1), false);
+            assert!(
+                matches!(app.mode, Mode::Attach),
+                "Ctrl-{key} has nothing left to offer"
+            );
+        }
+        let mut app = opened_on_office('f');
+        apply_discovery(&mut app, connected_event_in(0, "local"), false);
+        apply_discovery(&mut app, skipped(1), false);
+        assert!(app.servers.get(mode_server(&app)).is_none());
+
+        for key in ['n', 't'] {
+            let mut app = opened_on_office(key);
+            apply_discovery(&mut app, skipped(1), false);
+            assert!(
+                matches!(app.mode, Mode::Attach),
+                "Ctrl-{key} has nothing to pick"
+            );
+        }
+    }
+
+    /// What Enter asks for in the dialog that `key` opens, with the name `dev`.
+    fn create(key: char, index: usize) -> Vec<Effect> {
+        let label = Some("dev".to_owned());
+        vec![Effect::Attach(match key {
+            'n' => AttachSelection::NewSession {
+                server_index: index,
+                label,
+            },
+            _ => AttachSelection::NewWindow {
+                session_index: index,
+                label,
+            },
+        })]
+    }
+
+    fn enter(app: &mut App) -> Vec<Effect> {
+        send_key(app, KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    /// The dialog that `key` opened on `office`, with a typed name, after
+    /// `office` went away and left `local` and `beta`.
+    fn fallen_back(key: char) -> App {
+        let mut app = opened_on_office(key);
+        type_text(&mut app, "dev");
+        apply_discovery(&mut app, connected_event_in(0, "local"), false);
+        apply_discovery(&mut app, connected_event_in(2, "beta"), false);
+        apply_discovery(&mut app, skipped(1), false);
+        app
+    }
+
+    #[test]
+    fn a_create_dialog_asks_for_a_second_enter_after_a_fallback() {
+        for key in ['n', 't'] {
+            let mut app = fallen_back(key);
+            assert_eq!(enter(&mut app), vec![], "Ctrl-{key}");
+            assert_eq!(enter(&mut app), create(key, 0), "Ctrl-{key}");
+        }
+    }
+
+    #[test]
+    fn a_move_after_a_fallback_lets_enter_create_in_one_press() {
+        for key in ['n', 't'] {
+            for step in [KeyCode::Up, KeyCode::Down, KeyCode::Tab, KeyCode::BackTab] {
+                let mut app = fallen_back(key);
+                send_key(&mut app, step, KeyModifiers::NONE);
+                assert_eq!(enter(&mut app), create(key, 1), "Ctrl-{key} {step:?}");
+            }
+        }
+    }
+
+    /// Neither says that the user saw where the cursor went.
+    #[test]
+    fn a_refresh_or_typing_after_a_fallback_does_not_confirm_a_create() {
+        for key in ['n', 't'] {
+            let mut app = fallen_back(key);
+            send_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+            type_text(&mut app, "v");
+            apply_discovery(&mut app, connected_event_in(0, "local"), false);
+            assert_eq!(enter(&mut app), vec![], "Ctrl-{key}");
+            assert_eq!(enter(&mut app), create(key, 0), "Ctrl-{key}");
+        }
+    }
+
+    /// Opens the other create dialog from the open one, and types a name in it.
+    fn switch(app: &mut App, to: char) {
+        send_key(app, KeyCode::Char(to), KeyModifiers::CONTROL);
+        type_text(app, "dev");
+    }
+
+    #[test]
+    fn a_create_dialog_opened_from_another_still_asks_for_a_second_enter() {
+        for (from, to) in [('n', 't'), ('t', 'n')] {
+            let mut app = fallen_back(from);
+            switch(&mut app, to);
+            assert_eq!(enter(&mut app), vec![], "Ctrl-{from} Ctrl-{to}");
+            assert_eq!(enter(&mut app), create(to, 0), "Ctrl-{from} Ctrl-{to}");
+
+            let mut app = fallen_back(from);
+            switch(&mut app, to);
+            switch(&mut app, from);
+            assert_eq!(enter(&mut app), vec![], "Ctrl-{from} and back");
+            assert_eq!(enter(&mut app), create(from, 0), "Ctrl-{from} and back");
+        }
+    }
+
+    #[test]
+    fn a_create_dialog_opened_from_an_armed_one_needs_one_enter() {
+        for (from, to) in [('n', 't'), ('t', 'n')] {
+            let mut app = opened_on_office(from);
+            switch(&mut app, to);
+            assert_eq!(enter(&mut app), create(to, 0), "Ctrl-{to}: no fallback");
+
+            let mut app = fallen_back(from);
+            send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            switch(&mut app, to);
+            assert_eq!(enter(&mut app), create(to, 1), "Ctrl-{to}: after a move");
+
+            let mut app = fallen_back(from);
+            assert_eq!(enter(&mut app), vec![]);
+            switch(&mut app, to);
+            assert_eq!(enter(&mut app), create(to, 0), "Ctrl-{to}: after Enter");
+        }
+    }
+
+    #[test]
+    fn a_create_dialog_whose_server_stays_needs_one_enter() {
+        for key in ['n', 't'] {
+            let mut app = opened_on_office(key);
+            type_text(&mut app, "dev");
+            apply_discovery(&mut app, connected_event_in(0, "local"), false);
+            apply_discovery(&mut app, connected_event_in(1, "office"), false);
+            assert_eq!(enter(&mut app), create(key, 1), "Ctrl-{key}");
+
+            let mut app = opened_on_office(key);
+            type_text(&mut app, "dev");
+            apply_discovery(&mut app, connected_event_in(0, "local"), false);
+            apply_discovery(&mut app, skipped(0), false);
+            assert_eq!(enter(&mut app), create(key, 0), "Ctrl-{key}");
+        }
+    }
+
+    #[test]
+    fn the_new_window_dialog_follows_its_session_within_a_server() {
+        // The dialog is on the second session, and one of the two closes.
+        let after_closing = |closed: &str| {
+            let (_, sessions, servers) = split_fixture();
+            let mut app = App::new(Vec::new(), sessions.clone(), servers.clone());
+            send_key(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            type_text(&mut app, "dev");
+            let mut left = sessions;
+            left.retain(|session| session.session_id != closed);
+            app.apply_server_update(Vec::new(), left, servers, None, false);
+            app
+        };
+
+        let mut app = after_closing("session:1");
+        assert_eq!(enter(&mut app), create('t', 0), "its own session is left");
+
+        let mut app = after_closing("session:empty");
+        assert_eq!(enter(&mut app), vec![], "only the other session is left");
+        assert_eq!(enter(&mut app), create('t', 0));
+    }
+
+    /// Slot 0 holds whichever local server answers first.
+    #[test]
+    fn another_address_in_the_same_slot_is_another_server() {
+        let local_at = |address: &str| {
+            let mut event = connected_event_in(0, "local");
+            if let ProbeOutcome::Connected { server, .. } = &mut event.outcome {
+                server.address = address.parse().expect("test address");
+            }
+            event
+        };
+        let replaced = |key: char| {
+            let mut app = app_fixture();
+            apply_discovery(&mut app, local_at("http://127.0.0.1:1"), false);
+            send_key(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            if matches!(key, 'n' | 't') {
+                type_text(&mut app, "dev");
+            }
+            apply_discovery(&mut app, local_at("http://127.0.0.1:2"), false);
+            app
+        };
+
+        for key in ['n', 't'] {
+            let mut app = replaced(key);
+            assert_eq!(enter(&mut app), vec![], "Ctrl-{key}");
+            assert_eq!(enter(&mut app), create(key, 0), "Ctrl-{key}");
+        }
+        for key in ['r', 'k'] {
+            assert!(
+                matches!(replaced(key).mode, Mode::Attach),
+                "Ctrl-{key} has nothing left to offer"
+            );
+        }
+        let app = replaced('f');
+        assert!(app.servers.get(mode_server(&app)).is_none());
+    }
+
+    fn skipped(slot: usize) -> ServerDiscoveryEvent {
+        DiscoveryEvent {
+            slot,
+            outcome: ProbeOutcome::Skipped,
+        }
     }
 
     #[test]

@@ -59,11 +59,8 @@ pub(super) enum Msg {
 /// What `update` asks its caller to do, since the model does no I/O itself.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Effect {
-    Discover {
-        /// Runs without progress or warnings, behind a list that is current
-        /// enough to use.
-        silent: bool,
-    },
+    /// Starts a discovery pass. The model keeps whether it is silent.
+    Discover,
     RestoreForwards {
         server: Server,
         live: HashSet<String>,
@@ -72,8 +69,6 @@ pub(super) enum Effect {
     Manage(ManageOp),
     OpenForwards(ForwardsTarget),
     Forward(ForwardsAction),
-    #[expect(dead_code, reason = "the forwards actions still open the browser")]
-    OpenBrowser(String),
     /// The first pass had no server to try.
     NoServer,
     Quit,
@@ -307,6 +302,90 @@ pub(super) struct ManageChoice {
     pub(super) initial_label: String,
 }
 
+/// The row a rename or kill dialog was opened on. The dialog derives its
+/// choices from it for every frame, so they follow discovery.
+pub(super) struct ManageAnchor {
+    pub(super) server_index: usize,
+    pub(super) session_id: String,
+    /// `None` when no window was listed.
+    pub(super) window_id: Option<String>,
+    pub(super) block_id: Option<String>,
+}
+
+/// The row a dialog is on. Every dialog that acts on a listed row uses it, so
+/// that none acts on a row the user did not pick.
+#[derive(Clone, Copy)]
+pub(super) struct ListCursor {
+    pub(super) index: usize,
+    /// Names what went away when the row did and the cursor moved by itself.
+    /// The new one can be a wider scope or another server that the user never
+    /// aimed at, so the confirm key needs one more press first.
+    pub(super) confirm_again: Option<&'static str>,
+}
+
+impl ListCursor {
+    fn new(index: usize) -> Self {
+        Self {
+            index,
+            confirm_again: None,
+        }
+    }
+
+    /// Puts the cursor on a row that the user picked.
+    fn select(&mut self, index: usize) {
+        *self = Self::new(index);
+    }
+
+    /// The cursor of a dialog that opens from this one, on the row at `index`.
+    /// That row derives from this one, so it is no more the user's pick.
+    fn carry_to(self, index: usize) -> Self {
+        Self {
+            index,
+            confirm_again: self.confirm_again,
+        }
+    }
+
+    /// Follows the row to where it is `found` after the list changed to `len`
+    /// rows, or moves to the nearest one left. `noun` names the row if it went away.
+    fn follow(&mut self, found: Option<usize>, len: usize, noun: &'static str) {
+        self.index = found.unwrap_or_else(|| neighbour(self.index, len));
+        if found.is_none() {
+            self.confirm_again = Some(noun);
+        }
+    }
+
+    /// True when the confirm key can act. After the cursor moved by itself, the
+    /// first press only acknowledges the new row.
+    fn confirm(&mut self) -> bool {
+        self.confirm_again.take().is_none()
+    }
+}
+
+/// The choice a rename or kill dialog is on. The identity is what Enter acts
+/// on, because the choices can move while the dialog is open.
+pub(super) struct ManageCursor {
+    pub(super) target: ManageTarget,
+    pub(super) row: ListCursor,
+}
+
+impl ManageCursor {
+    pub(super) fn position(&self, choices: &[ManageChoice]) -> Option<usize> {
+        choices
+            .iter()
+            .position(|choice| choice.target == self.target)
+    }
+
+    /// Puts the cursor on a choice that the user picked.
+    fn move_to(&mut self, choices: &[ManageChoice], index: usize) {
+        self.target = choices[index].target.clone();
+        self.row.select(index);
+    }
+}
+
+/// A server index that matches no server, for a dialog or tab whose server is
+/// no longer listed.
+const NO_SERVER: usize = usize::MAX;
+
 pub(super) const SCOPE_COLUMN_WIDTH: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,15 +422,32 @@ impl AttachView {
     }
 }
 
+impl Mode {
+    /// True while a dialog's cursor moved by itself, so that the first Enter
+    /// only acknowledges where it went.
+    pub(super) fn confirm_waits(&self) -> bool {
+        match self {
+            Self::NewSession { server: cursor, .. }
+            | Self::NewWindow {
+                session: cursor, ..
+            } => cursor.confirm_again.is_some(),
+            Self::Rename { selected, .. } | Self::Kill { selected, .. } => {
+                selected.row.confirm_again.is_some()
+            }
+            Self::Attach | Self::Forwards(_) => false,
+        }
+    }
+}
+
 pub(super) enum Mode {
     Attach,
     NewSession {
-        server_index: usize,
+        server: ListCursor,
         first: usize,
         input: TextInput,
     },
     NewWindow {
-        session_index: usize,
+        session: ListCursor,
         first: usize,
         input: TextInput,
     },
@@ -359,14 +455,14 @@ pub(super) enum Mode {
     /// `input` is `Some` while the name box is open, and the list keeps its
     /// selection underneath so Esc can step back to it.
     Rename {
-        choices: Vec<ManageChoice>,
-        selected: usize,
+        anchor: ManageAnchor,
+        selected: ManageCursor,
         first: usize,
         input: Option<TextInput>,
     },
     Kill {
-        choices: Vec<ManageChoice>,
-        selected: usize,
+        anchor: ManageAnchor,
+        selected: ManageCursor,
         first: usize,
     },
     Forwards(Box<ForwardsView>),
@@ -391,8 +487,6 @@ pub(super) struct App {
     pub(super) discovering: bool,
     /// True until the first pass ends or the user acts on its results.
     initial_pass: bool,
-    /// Results that wait for an open dialog to close.
-    pending_updates: Vec<ServerDiscoveryEvent>,
     pub(super) labels: Vec<String>,
     pub(super) matcher: SkimMatcherV2,
     pub(super) attach_input: TextInput,
@@ -417,6 +511,8 @@ pub(super) struct App {
     pub(super) forwards: Vec<(usize, ForwardEntry)>,
     detach_key: DetachKey,
     pub(super) size: Rect,
+    /// Set by `prepare` when the frame has no room for the open dialog.
+    pub(super) dialog_hidden: bool,
     /// When the next silent refresh starts. `None` while a pass runs.
     pub(super) refresh_at: Option<Instant>,
 }
@@ -439,7 +535,6 @@ impl App {
             discovery_silent: false,
             discovering: false,
             initial_pass: true,
-            pending_updates: Vec::new(),
             labels,
             matcher: SkimMatcherV2::default(),
             attach_input: TextInput::default(),
@@ -460,6 +555,7 @@ impl App {
             forwards: Vec::new(),
             detach_key: DetachKey::default(),
             size: Rect::ZERO,
+            dialog_hidden: false,
             refresh_at: None,
         };
         state.rematch();
@@ -513,8 +609,7 @@ impl App {
         if let Some(effect) = effects.get(first_new) {
             self.begin_effect(effect);
         }
-        // The message can have closed the dialog that held results back.
-        changed | discovery::apply_pending(self)
+        changed
     }
 
     /// Shows what `effect` is about to do. The frame painted before it runs is
@@ -531,7 +626,11 @@ impl App {
     /// Derives the frame for `area` and keeps what later keys depend on: the
     /// scroll origins and the matches the selection indexes into.
     pub(super) fn prepare(&mut self, area: Rect) -> Option<Listing> {
-        let listing = Listing::of(self, area)?;
+        let listing = Listing::of(self, area);
+        self.dialog_hidden = listing
+            .as_ref()
+            .is_none_or(|listing| listing.dialog.as_ref().is_some_and(|d| d.height.is_none()));
+        let listing = listing?;
         self.attach_first = listing.first;
         self.match_targets = listing.matches.iter().map(|&(index, _)| index).collect();
         match &mut self.mode {
@@ -572,10 +671,6 @@ impl App {
         {
             self.attach_selected = pos;
         }
-    }
-
-    pub(super) fn is_attach_mode(&self) -> bool {
-        matches!(self.mode, Mode::Attach)
     }
 
     pub(super) fn set_loading(&mut self, servers: Vec<String>, is_refresh: bool) {
@@ -659,6 +754,7 @@ impl App {
         self.change_entries(still_loading, |app| {
             app.targets = targets;
             app.sessions = sessions;
+            app.server_slots = (0..servers.len()).collect();
             app.servers = servers;
         });
         if let Some(warning) = warning {
@@ -695,13 +791,25 @@ impl App {
         self.feedback = Some(feedback);
     }
 
-    /// Changes the listed servers and keeps the selection on the same row.
+    /// Changes the listed servers and keeps the selection, and whatever an open
+    /// dialog or tab points at, on the same thing.
     fn change_entries(&mut self, still_loading: bool, change: impl FnOnce(&mut Self)) {
         let prev = self.selected_identity();
         let prev_selected = self.attach_selected;
         let prev_first = self.attach_first;
+        let prev_servers: Vec<_> = self
+            .server_slots
+            .iter()
+            .copied()
+            .zip(self.servers.iter().cloned())
+            .collect();
+        let prev_window_session = match &self.mode {
+            Mode::NewWindow { session, .. } => self.sessions.get(session.index).cloned(),
+            _ => None,
+        };
 
         change(self);
+        self.follow_mode(&prev_servers, prev_window_session);
         self.labels = self.targets.iter().map(Target::search_text).collect();
         self.rematch();
         self.attach_first = prev_first;
@@ -794,17 +902,6 @@ impl App {
         }
     }
 
-    /// Whether the frame must reserve a status row. The cases are the ones the
-    /// view's `status_line` has words for, so the two must change together.
-    pub(super) fn has_status(&self) -> bool {
-        self.busy.is_some()
-            || self.feedback.is_some()
-            || matches!(&self.mode, Mode::Forwards(view) if view.error.is_some())
-            || !self.discovery_warnings.is_empty()
-            || !self.loading.is_empty()
-            || self.refreshing
-    }
-
     pub(super) fn match_count(&self) -> usize {
         self.match_targets.len()
     }
@@ -859,175 +956,58 @@ impl App {
         })
     }
 
-    fn session_counts(&self, session_index: usize) -> (usize, usize) {
-        let mut windows = HashSet::new();
-        let mut blocks = 0;
-        for target in &self.targets {
-            if target.session_index == session_index {
-                windows.insert(target.window_id.as_str());
-                blocks += 1;
-            }
-        }
-        (windows.len(), blocks)
-    }
-
-    pub(super) fn build_manage_choices(
-        &self,
-        for_kill: bool,
-    ) -> Option<(Vec<ManageChoice>, usize)> {
-        if self.sessions.is_empty() {
-            return None;
-        }
+    /// Where a rename or kill dialog opens: on the selected row, or on the first
+    /// session when there are no windows at all.
+    fn manage_anchor(&self) -> Option<(ManageAnchor, ManageCursor)> {
         if self.targets.is_empty() {
-            let choices = self
-                .sessions
-                .iter()
-                .map(|session| ManageChoice {
-                    target: ManageTarget {
-                        server_index: session.server_index,
-                        session_id: session.session_id.clone(),
-                        scope: ManageScope::Session,
-                    },
-                    server_name: session.server_name.clone(),
-                    display: session.display_name(),
-                    leaf_label: session.label.clone(),
-                    detail: "(no windows)".to_owned(),
-                    initial_label: session.label.clone(),
-                })
-                .collect();
-            return Some((choices, 0));
+            let session = self.sessions.first()?;
+            let anchor = ManageAnchor {
+                server_index: session.server_index,
+                session_id: session.session_id.clone(),
+                window_id: None,
+                block_id: None,
+            };
+            let cursor = ManageCursor {
+                target: ManageTarget {
+                    server_index: session.server_index,
+                    session_id: session.session_id.clone(),
+                    scope: ManageScope::Session,
+                },
+                row: ListCursor::new(0),
+            };
+            return Some((anchor, cursor));
         }
 
         let &target_index = self.match_targets.get(self.attach_selected)?;
         let target = &self.targets[target_index];
-        let session = &self.sessions[target.session_index];
-        let session_display = session.display_name();
-        let (win_count, blk_count) = self.session_counts(target.session_index);
-
-        let session_detail = if for_kill {
-            format!(
-                "({win_count} {}, {blk_count} {})",
-                plural(win_count, "window", "windows"),
-                plural(blk_count, "block", "blocks"),
-            )
+        // The session comes first, then its window, then the block.
+        let (scope, index) = if target.window_block_count > 1 {
+            (ManageScope::Block(target.block_id.clone()), 2)
         } else {
-            String::new()
+            (ManageScope::Window(target.window_id.clone()), 1)
         };
-
-        let window_leaf = match &target.window_label {
-            Some(label) => format!("{} {label}", target.window_number),
-            None => target.window_number.to_string(),
+        let anchor = ManageAnchor {
+            server_index: target.server_index,
+            session_id: target.session_id.clone(),
+            window_id: Some(target.window_id.clone()),
+            block_id: Some(target.block_id.clone()),
         };
-        let window_display = format!("{session_display} / {window_leaf}");
-        let window_detail = if for_kill {
-            format!(
-                "({} {})",
-                target.window_block_count,
-                plural(target.window_block_count, "block", "blocks"),
-            )
-        } else {
-            String::new()
-        };
-
-        let block_index_text = if target.window_block_count > 1 {
-            format!("{}.{}", target.window_number, target.block_number)
-        } else {
-            target.window_number.to_string()
-        };
-        let block_name = target
-            .block_label
-            .as_deref()
-            .or(target.process.as_deref())
-            .or((!target.block_raw_label.is_empty()).then_some(target.block_raw_label.as_str()));
-        let block_leaf = match block_name {
-            Some(name) => format!("{block_index_text} {name}"),
-            None => block_index_text,
-        };
-        let block_display = format!("{session_display} / {block_leaf}");
-        let block_detail = if for_kill && target.window_block_count == 1 {
-            "(closes window)".to_owned()
-        } else {
-            String::new()
-        };
-
-        let mut choices = vec![
-            ManageChoice {
-                target: ManageTarget {
-                    server_index: target.server_index,
-                    session_id: target.session_id.clone(),
-                    scope: ManageScope::Session,
-                },
-                server_name: session.server_name.clone(),
-                display: session_display,
-                leaf_label: session.label.clone(),
-                detail: session_detail,
-                initial_label: session.label.clone(),
+        let cursor = ManageCursor {
+            target: ManageTarget {
+                server_index: target.server_index,
+                session_id: target.session_id.clone(),
+                scope,
             },
-            ManageChoice {
-                target: ManageTarget {
-                    server_index: target.server_index,
-                    session_id: target.session_id.clone(),
-                    scope: ManageScope::Window(target.window_id.clone()),
-                },
-                server_name: session.server_name.clone(),
-                display: window_display,
-                leaf_label: window_leaf,
-                detail: window_detail,
-                initial_label: target.window_label.clone().unwrap_or_default(),
-            },
-            ManageChoice {
-                target: ManageTarget {
-                    server_index: target.server_index,
-                    session_id: target.session_id.clone(),
-                    scope: ManageScope::Block(target.block_id.clone()),
-                },
-                server_name: session.server_name.clone(),
-                display: block_display,
-                leaf_label: block_leaf,
-                detail: block_detail,
-                initial_label: target.block_label.clone().unwrap_or_default(),
-            },
-        ];
-
-        // Also include any empty sessions so they remain manageable even when
-        // other sessions have open windows. Keep empty sessions on the target's
-        // server right after it so each host stays under a single tree header.
-        let mut same_server_empty = Vec::new();
-        let mut other_server_empty = Vec::new();
-        for (idx, other) in self.sessions.iter().enumerate() {
-            if idx == target.session_index {
-                continue;
-            }
-            if !self.targets.iter().any(|t| t.session_index == idx) {
-                let choice = ManageChoice {
-                    target: ManageTarget {
-                        server_index: other.server_index,
-                        session_id: other.session_id.clone(),
-                        scope: ManageScope::Session,
-                    },
-                    server_name: other.server_name.clone(),
-                    display: other.display_name(),
-                    leaf_label: other.label.clone(),
-                    detail: "(no windows)".to_owned(),
-                    initial_label: other.label.clone(),
-                };
-                if other.server_index == target.server_index {
-                    same_server_empty.push(choice);
-                } else {
-                    other_server_empty.push(choice);
-                }
-            }
-        }
-        choices.extend(same_server_empty);
-        choices.extend(other_server_empty);
-
-        let default_selected = if target.window_block_count > 1 { 2 } else { 1 };
-        Some((choices, default_selected))
+            row: ListCursor::new(index),
+        };
+        Some((anchor, cursor))
     }
 }
 
-fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
-    if count == 1 { singular } else { plural }
+/// The row to select in a list of `len` once the one at `index` is gone: the
+/// row above it, which in a tree of scopes is the one that held it.
+fn neighbour(index: usize, len: usize) -> usize {
+    index.saturating_sub(1).min(len.saturating_sub(1))
 }
 
 fn word_left(query: &[char], cursor: usize) -> usize {
@@ -1063,6 +1043,16 @@ pub(super) fn type_text(app: &mut App, text: &str) {
         let effects = send_key(app, KeyCode::Char(ch), KeyModifiers::NONE);
         assert_eq!(effects, vec![]);
     }
+}
+
+/// Lists the servers again without `block_id`, as a pass reports it after
+/// another client closed the block.
+#[cfg(test)]
+pub(super) fn remove_block(app: &mut App, block_id: &str) {
+    let mut targets = app.targets.clone();
+    targets.retain(|target| target.block_id != block_id);
+    let (sessions, servers) = (app.sessions.clone(), app.servers.clone());
+    app.apply_server_update(targets, sessions, servers, None, false);
 }
 
 #[cfg(test)]
@@ -1490,7 +1480,6 @@ mod tests {
             vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
-
         // Render empty state cleanly.
         let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(screen.contains("No sessions yet"));
@@ -1740,6 +1729,307 @@ mod tests {
                 },
             })]
         );
+    }
+
+    #[test]
+    fn the_dialog_footer_says_when_enter_needs_another_press() {
+        let cases = [
+            (
+                'k',
+                "Enter kill · ↑↓ select · Esc cancel",
+                "Row gone · Enter again to kill this one · Esc cancel",
+            ),
+            (
+                'r',
+                "Enter name · ↑↓ select · Esc cancel",
+                "Row gone · Enter again to rename this one · Esc cancel",
+            ),
+        ];
+        for (key, usual, closed) in cases {
+            for clears in [KeyCode::Enter, KeyCode::Up] {
+                let (targets, sessions, servers) = split_fixture();
+                let mut state = App::new(targets, sessions, servers);
+                send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+                send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+                let footer = |state: &mut App, width| {
+                    let screen = render_text(state, width, 18).join("\n");
+                    (screen.contains(usual), screen.contains(closed))
+                };
+
+                // The cursor is on block 2, so this only moves its row.
+                remove_block(&mut state, "block:1");
+                assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
+
+                remove_block(&mut state, "block:2");
+                // 60 columns is the narrowest frame that holds both lines whole.
+                for width in [100, 80, 60] {
+                    assert_eq!(footer(&mut state, width), (false, true), "Ctrl-{key}");
+                }
+
+                assert_eq!(send_key(&mut state, clears, KeyModifiers::NONE), vec![]);
+                assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_create_dialog_footer_says_when_enter_needs_another_press() {
+        let cases = [
+            (
+                'n',
+                "Enter create · Tab server · Esc cancel",
+                "Server gone · Enter again to create here · Esc cancel",
+            ),
+            (
+                't',
+                "Enter create · Tab session · Esc cancel",
+                "Session gone · Enter again to create here · Esc cancel",
+            ),
+        ];
+        for (key, usual, closed) in cases {
+            let (mut targets, mut sessions, mut servers) = sample_fixture();
+            let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
+            // On the second server, which then goes away.
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let footer = |state: &mut App, width| {
+                let screen = render_text(state, width, 18).join("\n");
+                (screen.contains(usual), screen.contains(closed))
+            };
+            assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
+
+            targets.pop();
+            sessions.pop();
+            servers.pop();
+            state.apply_server_update(targets, sessions, servers, None, false);
+            // 60 columns is the narrowest frame that holds both lines whole.
+            for width in [100, 80, 60] {
+                assert_eq!(footer(&mut state, width), (false, true), "Ctrl-{key}");
+            }
+
+            assert_eq!(
+                send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+                vec![]
+            );
+            assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
+        }
+    }
+
+    #[test]
+    fn the_footer_still_names_what_closed_after_a_switch_of_create_dialog() {
+        // Only the session closes in the second case, so its server must not
+        // be reported as closed.
+        let cases = [
+            ('n', 't', "Server gone", "Enter create · Tab session"),
+            ('t', 'n', "Session gone", "Enter create · Tab server"),
+        ];
+        for (from, to, closed, usual) in cases {
+            let (mut targets, mut sessions, mut servers) = sample_fixture();
+            let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+            send_key(&mut state, KeyCode::Char(from), KeyModifiers::CONTROL);
+            targets.pop();
+            sessions.pop();
+            if from == 'n' {
+                servers.pop();
+            }
+            state.apply_server_update(targets, sessions, servers, None, false);
+            send_key(&mut state, KeyCode::Char(to), KeyModifiers::CONTROL);
+
+            let closed = format!("{closed} · Enter again to create here · Esc cancel");
+            for width in [100, 80, 60] {
+                let screen = render_text(&mut state, width, 18).join("\n");
+                assert!(screen.contains(&closed), "Ctrl-{to} at {width}: {screen}");
+            }
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+            let screen = render_text(&mut state, 100, 18).join("\n");
+            assert!(screen.contains(usual), "Ctrl-{to}: {screen}");
+        }
+    }
+
+    #[test]
+    fn the_filter_box_and_footer_do_not_promise_one_enter_while_it_needs_two() {
+        let screen = |state: &mut App| render_text(state, 100, 18).join("\n");
+        for (key, verb) in [('k', "kill"), ('r', "rename")] {
+            let (targets, sessions, servers) = split_fixture();
+            let mut state = App::new(targets, sessions, servers);
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let once = format!("Press Enter to {verb} the selection");
+            let twice = format!("Press Enter twice to {verb} the selection");
+            let text = screen(&mut state);
+            assert!(
+                text.contains(&once) && text.contains("Enter confirm"),
+                "{text}"
+            );
+
+            remove_block(&mut state, "block:2");
+            let text = screen(&mut state);
+            assert!(
+                !text.contains(&once) && !text.contains("Enter confirm"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&twice) && text.contains("Enter twice confirm"),
+                "{text}"
+            );
+
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+            let text = screen(&mut state);
+            assert!(
+                text.contains(&once) && text.contains("Enter confirm"),
+                "{text}"
+            );
+        }
+        for key in ['n', 't'] {
+            let (mut targets, mut sessions, mut servers) = sample_fixture();
+            let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            targets.pop();
+            sessions.pop();
+            servers.pop();
+            state.apply_server_update(targets, sessions, servers, None, false);
+            let text = screen(&mut state);
+            assert!(!text.contains("Enter confirm"), "Ctrl-{key}: {text}");
+            assert!(text.contains("Enter twice confirm"), "Ctrl-{key}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_new_window_dialog_with_one_session_left_shows_it_while_enter_waits() {
+        let (_, sessions, servers) = split_fixture();
+        let mut state = App::new(Vec::new(), sessions.clone(), servers.clone());
+        send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        let mut left = sessions;
+        left.retain(|session| session.session_id != "session:empty");
+        state.apply_server_update(Vec::new(), left, servers, None, false);
+        let hint = "Type a window name";
+
+        let rows = render_rows(&mut state, 100, 18);
+        assert!(row_selected(&rows, "work"), "{:#?}", row_texts(&rows));
+        assert!(!row_texts(&rows).join("\n").contains(hint));
+
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
+        let text = render_text(&mut state, 100, 18).join("\n");
+        assert!(text.contains(hint), "{text}");
+    }
+
+    /// At 80x8 the body has three rows, and no dialog fits in them.
+    #[test]
+    fn dialog_keys_wait_while_the_frame_has_no_room_for_the_dialog() {
+        for key in ['k', 'r', 'n', 't'] {
+            let mut state = app_fixture();
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let text = render_text(&mut state, 80, 8).join("\n");
+            assert!(!text.contains("· Esc cancel"), "Ctrl-{key}: {text}");
+            for code in [
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Tab,
+                KeyCode::Char('y'),
+            ] {
+                assert_eq!(
+                    send_key(&mut state, code, KeyModifiers::NONE),
+                    vec![],
+                    "Ctrl-{key} {code:?}"
+                );
+            }
+
+            render_text(&mut state, 80, 30);
+            let effects = send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+            match key {
+                'k' => assert!(
+                    matches!(effects.as_slice(), [Effect::Manage(ManageOp::Kill { .. })]),
+                    "{effects:?}"
+                ),
+                'r' => assert_eq!(effects, vec![]),
+                'n' => assert_eq!(
+                    effects,
+                    vec![Effect::Attach(AttachSelection::NewSession {
+                        server_index: 0,
+                        label: None,
+                    })]
+                ),
+                _ => assert_eq!(
+                    effects,
+                    vec![Effect::Attach(AttachSelection::NewWindow {
+                        session_index: 0,
+                        label: None,
+                    })]
+                ),
+            }
+
+            let mut state = app_fixture();
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            render_text(&mut state, 80, 8);
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+            let text = render_text(&mut state, 80, 30).join("\n");
+            assert!(text.contains("Filter:"), "Esc closes Ctrl-{key}: {text}");
+
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            render_text(&mut state, 80, 8);
+            assert_eq!(
+                send_key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+                vec![Effect::Quit]
+            );
+        }
+    }
+
+    /// Only Esc acts on a dialog that the frame has no room for, so nothing on
+    /// the frame may offer Enter.
+    #[test]
+    fn a_hidden_dialog_does_not_offer_enter() {
+        for key in ['k', 'r', 'n', 't'] {
+            let mut state = app_fixture();
+            send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let text = render_text(&mut state, 80, 8);
+            assert!(
+                text.iter().all(|row| !row.contains("Enter")),
+                "Ctrl-{key}: {text:#?}"
+            );
+            assert!(
+                text.iter().any(|row| row.contains("│Filter:")),
+                "Ctrl-{key}: {text:#?}"
+            );
+            assert!(
+                text.iter().any(|row| row.trim() == "Esc cancel"),
+                "Ctrl-{key}: {text:#?}"
+            );
+        }
+    }
+
+    /// The agents tab orders agents differently in each layout.
+    #[test]
+    fn ctrl_v_in_the_new_window_dialog_keeps_the_highlighted_agent() {
+        let (targets, sessions, servers) = agents_fixture();
+        let mut state = App::new(targets, sessions, servers);
+        send_key(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        send_key(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        let highlighted = |state: &mut App| {
+            let rows = render_rows(state, 100, 30);
+            [
+                "done codex",
+                "working claude",
+                "working gemini",
+                "error opencode",
+            ]
+            .into_iter()
+            .find(|status| row_selected(&rows, status))
+        };
+        let before = highlighted(&mut state);
+        assert!(before.is_some());
+
+        send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        send_key(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(highlighted(&mut state), before);
     }
 
     #[test]

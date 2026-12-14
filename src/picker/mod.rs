@@ -1201,7 +1201,7 @@ mod tests {
     }
 
     fn discovery_warning_feedback(warnings: &[String]) -> Option<Feedback> {
-        super::view::format_warnings(warnings).map(|text| Feedback {
+        super::listing::format_warnings(warnings).map(|text| Feedback {
             text,
             is_error: true,
         })

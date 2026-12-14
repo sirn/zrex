@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fuzzy_matcher::FuzzyMatcher;
 use ratatui::layout::{Constraint, Layout, Rect};
 
 use super::app::{App, AttachView, ManageChoice, Mode};
 use super::forwards::ForwardsView;
+use super::model::{ManageScope, ManageTarget, SessionChoice, Target};
 use super::tree::{
     ManageTreeLine, SessionTreeLine, TreeLine, build_manage_tree_lines, build_session_tree_lines,
     build_tree_lines,
@@ -23,6 +24,10 @@ pub(super) struct Listing {
     /// First row of `rows` on screen.
     pub(super) first: usize,
     pub(super) selected_row: Option<usize>,
+    /// The line drawn instead of the list when it has no rows to show.
+    pub(super) hint: Option<String>,
+    /// The status row's text, when the frame has one.
+    pub(super) status: Option<(String, StatusKind)>,
     /// Set while a dialog is open.
     pub(super) dialog: Option<DialogListing>,
     /// Set while the forwards tab is open.
@@ -32,8 +37,38 @@ pub(super) struct Listing {
 pub(super) struct DialogListing {
     /// The scopes a kill or rename dialog offers; empty for the other dialogs.
     pub(super) choices: Vec<ManageChoice>,
+    /// The entry of `choices` that the cursor is on.
+    pub(super) selected: Option<usize>,
+    pub(super) rows: DialogRows,
+    /// The entry of `rows` that the cursor is on.
+    pub(super) selected_row: Option<usize>,
     /// First row of the dialog's list on screen.
     pub(super) first: usize,
+    /// Rows of the list on screen, or `None` when the dialog does not fit and
+    /// is not drawn.
+    pub(super) height: Option<u16>,
+}
+
+/// The rows of a dialog's list.
+pub(super) enum DialogRows {
+    Servers(Vec<String>),
+    Sessions(Vec<SessionTreeLine>),
+    /// The New Window hint, when there is no session to pick.
+    Hint,
+    /// The scope being renamed, above the name box.
+    Picked,
+    Scopes(Vec<ManageTreeLine>),
+}
+
+impl DialogRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Servers(names) => names.len(),
+            Self::Sessions(lines) => lines.len(),
+            Self::Hint | Self::Picked => FIXED_DIALOG_ROWS,
+            Self::Scopes(lines) => lines.len(),
+        }
+    }
 }
 
 pub(super) struct ForwardsListing {
@@ -57,7 +92,8 @@ pub(super) enum ForwardsLine {
 
 impl Listing {
     pub(super) fn of(app: &App, area: Rect) -> Option<Self> {
-        let layout = layout(area, app.has_status())?;
+        let status = status_line(app);
+        let layout = layout(area, status.is_some())?;
         let matches = ranked_matches(app);
         // Forwards are host-level facts: they only make sense next to the windows
         // tab, and a filtered list is about the windows that matched.
@@ -88,9 +124,8 @@ impl Listing {
         // A list that is not drawn keeps its origin, so scrolling stays sticky
         // across a short frame, a hint in place of the rows, or a visit to the
         // forwards tab.
-        let hint_only =
-            app.targets.is_empty() || (app.view == AttachView::Agents && !app.has_agents());
-        let hidden = visible == 0 || hint_only || matches!(app.mode, Mode::Forwards(_));
+        let hint = list_hint(app);
+        let hidden = visible == 0 || hint.is_some() || matches!(app.mode, Mode::Forwards(_));
         let first = if hidden {
             app.attach_first
         } else {
@@ -113,9 +148,113 @@ impl Listing {
             matches,
             first,
             selected_row,
+            hint,
+            status,
             dialog,
             forwards,
         })
+    }
+}
+
+/// The line drawn instead of the list when it has no rows to show.
+fn list_hint(app: &App) -> Option<String> {
+    if app.targets.is_empty() {
+        return Some(empty_message(app));
+    }
+    (app.view == AttachView::Agents && !app.has_agents())
+        .then(|| "No active agents — press Esc or Ctrl-G for the windows tab".to_owned())
+}
+
+fn empty_message(state: &App) -> String {
+    if state.servers.is_empty() {
+        if state.loading.is_empty() {
+            "No reachable servers — press Esc to quit".to_owned()
+        } else {
+            "Waiting for servers to respond…".to_owned()
+        }
+    } else if state.sessions.is_empty() {
+        "No sessions yet — press Ctrl-N to create one".to_owned()
+    } else {
+        "No open windows — Ctrl-T new window, Ctrl-N new session, Ctrl-R rename, Ctrl-K kill"
+            .to_owned()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StatusKind {
+    Info,
+    Error,
+}
+
+fn status_line(state: &App) -> Option<(String, StatusKind)> {
+    if let Some(busy) = &state.busy {
+        return Some((one_line(busy), StatusKind::Info));
+    }
+    if let Some(feedback) = &state.feedback {
+        return Some((
+            one_line(&feedback.text),
+            if feedback.is_error {
+                StatusKind::Error
+            } else {
+                StatusKind::Info
+            },
+        ));
+    }
+    if let Mode::Forwards(view) = &state.mode
+        && let Some(error) = &view.error
+    {
+        return Some((one_line(error), StatusKind::Error));
+    }
+    let loading = (!state.loading.is_empty())
+        .then(|| format_loading(&state.loading, state.loading_is_refresh));
+    if let Some(warning) = format_warnings(state.discovery_warnings.as_slice()) {
+        return Some((
+            match loading {
+                Some(loading) => format!("{warning} · {loading}"),
+                None => warning,
+            },
+            StatusKind::Error,
+        ));
+    }
+    if let Some(loading) = loading {
+        return Some((loading, StatusKind::Info));
+    }
+    state
+        .refreshing
+        .then(|| ("Refreshing…".to_owned(), StatusKind::Info))
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn format_warnings(warnings: &[String]) -> Option<String> {
+    let first = warnings.first()?;
+    Some(match warnings.len() {
+        1 => first.clone(),
+        len => {
+            let rest = len - 1;
+            format!(
+                "{first} (and {rest} more server warning{})",
+                if rest == 1 { "" } else { "s" }
+            )
+        }
+    })
+}
+
+fn format_loading(servers: &[String], is_refresh: bool) -> String {
+    let prefix = if is_refresh {
+        "Refreshing"
+    } else {
+        "Connecting to"
+    };
+    match servers {
+        [] => format!("{prefix}…"),
+        [one] => format!("{prefix} {one}…"),
+        [first, second] => format!("{prefix} {first}, {second}…"),
+        [first, second, rest @ ..] => {
+            format!("{prefix} {first}, {second}, +{} more…", rest.len())
+        }
     }
 }
 
@@ -184,91 +323,236 @@ pub(super) fn ranked_matches(app: &App) -> Vec<(usize, Vec<usize>)> {
 }
 
 fn dialog_listing(app: &App, body: Rect) -> Option<DialogListing> {
-    let mut choices = Vec::new();
+    let choices = manage_choices(app);
+    let selected_choice = match &app.mode {
+        Mode::Rename { selected, .. } | Mode::Kill { selected, .. } => selected.position(&choices),
+        _ => None,
+    };
     // `anchor` is a heading row that scrolling must not leave above the list.
-    let (first, rows, selected, anchor, has_input) = match &app.mode {
-        Mode::NewSession {
-            server_index,
-            first,
-            ..
-        } => (*first, app.servers.len(), *server_index, None, true),
+    let (first, rows, selected_row, anchor, has_input) = match &app.mode {
+        Mode::NewSession { server, first, .. } => (
+            *first,
+            DialogRows::Servers(app.server_names()),
+            Some(server.index),
+            None,
+            true,
+        ),
         // With one session there is nothing to pick: a hint replaces the list.
-        Mode::NewWindow { first, .. } if app.sessions.len() <= 1 => {
-            (*first, FIXED_DIALOG_ROWS, 0, None, true)
+        // After a fallback the session stays, so that Enter says where.
+        Mode::NewWindow { session, first, .. }
+            if app.sessions.len() <= 1 && session.confirm_again.is_none() =>
+        {
+            (*first, DialogRows::Hint, None, None, true)
         }
-        Mode::NewWindow {
-            session_index,
-            first,
-            ..
-        } => {
+        Mode::NewWindow { session, first, .. } => {
             let lines = build_session_tree_lines(&app.sessions);
             let selected = lines.iter().position(|line| {
-                matches!(line, SessionTreeLine::Session { index, .. } if index == session_index)
+                matches!(line, SessionTreeLine::Session { index, .. } if *index == session.index)
             });
             let anchor = lines
                 .iter()
                 .rposition(|line| matches!(line, SessionTreeLine::Host { .. }));
-            (*first, lines.len(), selected.unwrap_or(0), anchor, true)
+            (*first, DialogRows::Sessions(lines), selected, anchor, true)
         }
+        // Only the picked scope is listed above the name box.
         Mode::Rename {
-            selected,
             first,
-            input,
+            input: Some(_),
             ..
-        } => {
-            choices = manage_choices(app, false);
-            if input.is_some() {
-                // Only the picked scope is listed above the name box.
-                (*first, FIXED_DIALOG_ROWS, 0, None, true)
-            } else {
-                let (rows, selected, anchor) = manage_rows(&choices, *selected);
-                (*first, rows, selected, anchor, false)
-            }
-        }
-        Mode::Kill {
-            selected, first, ..
-        } => {
-            choices = manage_choices(app, true);
-            let (rows, selected, anchor) = manage_rows(&choices, *selected);
-            (*first, rows, selected, anchor, false)
+        } => (*first, DialogRows::Picked, None, None, true),
+        Mode::Rename { first, .. } | Mode::Kill { first, .. } => {
+            let lines = build_manage_tree_lines(&choices);
+            let selected = lines.iter().position(|line| {
+                matches!(line, ManageTreeLine::Choice { index, .. } if Some(*index) == selected_choice)
+            });
+            let anchor = lines
+                .iter()
+                .rposition(|line| matches!(line, ManageTreeLine::Host { .. }));
+            (*first, DialogRows::Scopes(lines), selected, anchor, false)
         }
         Mode::Attach | Mode::Forwards(_) => return None,
     };
+    let len = rows.len();
+    let height = dialog_list_height(body, len, has_input);
     // A dialog that does not fit is not drawn, so it keeps its origin.
-    let first = match dialog_list_height(body, rows, has_input) {
+    let first = match height {
         Some(height) => {
             let visible = usize::from(height);
+            let selected = selected_row.unwrap_or(0);
             let mut first = scroll_first(first, selected, visible);
+            // Up to the last heading, but never so far that the cursor drops
+            // off the bottom.
             if let Some(anchor) = anchor {
-                first = first.min(anchor);
+                first = first.min(anchor.max((selected + 1).saturating_sub(visible)));
             }
-            first.min(rows.saturating_sub(visible))
+            first.min(len.saturating_sub(visible))
         }
         None => first,
     };
-    Some(DialogListing { choices, first })
+    Some(DialogListing {
+        choices,
+        selected: selected_choice,
+        rows,
+        selected_row,
+        first,
+        height,
+    })
 }
 
-/// The view draws these rebuilt choices, while Enter acts on the copy that
-/// `Mode` took when the dialog opened. That is safe only because discovery is
-/// deferred while a dialog is open, until Task 8 removes the copy.
-fn manage_choices(app: &App, for_kill: bool) -> Vec<ManageChoice> {
-    app.build_manage_choices(for_kill)
-        .map(|(choices, _)| choices)
-        .unwrap_or_default()
+/// What an open rename or kill dialog offers, as the servers are listed now:
+/// the anchored session, its window and block, and the sessions that have no
+/// row of their own in the list. Empty while no such dialog is open.
+pub(super) fn manage_choices(app: &App) -> Vec<ManageChoice> {
+    let (anchor, selected, for_kill) = match &app.mode {
+        Mode::Rename {
+            anchor, selected, ..
+        } => (anchor, selected, false),
+        Mode::Kill {
+            anchor, selected, ..
+        } => (anchor, selected, true),
+        _ => return Vec::new(),
+    };
+    let in_anchor = |server_index: usize, session_id: &str| {
+        server_index == anchor.server_index && session_id == anchor.session_id
+    };
+    let is_selected = |session: &SessionChoice| {
+        session.server_index == selected.target.server_index
+            && session.session_id == selected.target.session_id
+    };
+
+    let mut choices = Vec::new();
+    // Sessions on the anchor's server come right after it, so each host stays
+    // under a single tree header.
+    let mut same_server = Vec::new();
+    let mut other_servers = Vec::new();
+    for (index, session) in app.sessions.iter().enumerate() {
+        if in_anchor(session.server_index, &session.session_id) {
+            choices.push(session_choice(app, index, for_kill));
+            let find = |matches: &dyn Fn(&Target) -> bool| {
+                app.targets.iter().find(|target| {
+                    in_anchor(target.server_index, &target.session_id) && matches(target)
+                })
+            };
+            let window = find(&|target| Some(&target.window_id) == anchor.window_id.as_ref());
+            let block = find(&|target| Some(&target.block_id) == anchor.block_id.as_ref());
+            choices.extend(window.map(|target| window_choice(session, target, for_kill)));
+            choices.extend(block.map(|target| block_choice(session, target, for_kill)));
+        // A session that gets its first window leaves the dialog, except from
+        // under the cursor: it is still there to act on.
+        } else if is_selected(session) || app.targets.iter().all(|t| t.session_index != index) {
+            let choice = session_choice(app, index, for_kill);
+            if session.server_index == anchor.server_index {
+                same_server.push(choice);
+            } else {
+                other_servers.push(choice);
+            }
+        }
+    }
+    choices.extend(same_server);
+    choices.extend(other_servers);
+    choices
 }
 
-/// The row count of the manage tree, the row of the selected choice, and the
-/// last host heading.
-fn manage_rows(choices: &[ManageChoice], selected: usize) -> (usize, usize, Option<usize>) {
-    let lines = build_manage_tree_lines(choices);
-    let selected_row = lines.iter().position(
-        |line| matches!(line, ManageTreeLine::Choice { index, .. } if *index == selected),
-    );
-    let anchor = lines
-        .iter()
-        .rposition(|line| matches!(line, ManageTreeLine::Host { .. }));
-    (lines.len(), selected_row.unwrap_or(0), anchor)
+fn session_choice(app: &App, session_index: usize, for_kill: bool) -> ManageChoice {
+    let session = &app.sessions[session_index];
+    let mut windows = HashSet::new();
+    let mut blocks = 0;
+    for target in &app.targets {
+        if target.session_index == session_index {
+            windows.insert(target.window_id.as_str());
+            blocks += 1;
+        }
+    }
+    let detail = if blocks == 0 {
+        "(no windows)".to_owned()
+    } else if for_kill {
+        format!(
+            "({} {}, {blocks} {})",
+            windows.len(),
+            plural(windows.len(), "window", "windows"),
+            plural(blocks, "block", "blocks"),
+        )
+    } else {
+        String::new()
+    };
+    ManageChoice {
+        target: ManageTarget {
+            server_index: session.server_index,
+            session_id: session.session_id.clone(),
+            scope: ManageScope::Session,
+        },
+        server_name: session.server_name.clone(),
+        display: session.display_name(),
+        leaf_label: session.label.clone(),
+        detail,
+        initial_label: session.label.clone(),
+    }
+}
+
+fn window_choice(session: &SessionChoice, target: &Target, for_kill: bool) -> ManageChoice {
+    let leaf_label = match &target.window_label {
+        Some(label) => format!("{} {label}", target.window_number),
+        None => target.window_number.to_string(),
+    };
+    let detail = if for_kill {
+        format!(
+            "({} {})",
+            target.window_block_count,
+            plural(target.window_block_count, "block", "blocks"),
+        )
+    } else {
+        String::new()
+    };
+    ManageChoice {
+        target: ManageTarget {
+            server_index: target.server_index,
+            session_id: target.session_id.clone(),
+            scope: ManageScope::Window(target.window_id.clone()),
+        },
+        server_name: session.server_name.clone(),
+        display: format!("{} / {leaf_label}", session.display_name()),
+        leaf_label,
+        detail,
+        initial_label: target.window_label.clone().unwrap_or_default(),
+    }
+}
+
+fn block_choice(session: &SessionChoice, target: &Target, for_kill: bool) -> ManageChoice {
+    let index_text = if target.window_block_count > 1 {
+        format!("{}.{}", target.window_number, target.block_number)
+    } else {
+        target.window_number.to_string()
+    };
+    let name = target
+        .block_label
+        .as_deref()
+        .or(target.process.as_deref())
+        .or((!target.block_raw_label.is_empty()).then_some(target.block_raw_label.as_str()));
+    let leaf_label = match name {
+        Some(name) => format!("{index_text} {name}"),
+        None => index_text,
+    };
+    let detail = if for_kill && target.window_block_count == 1 {
+        "(closes window)".to_owned()
+    } else {
+        String::new()
+    };
+    ManageChoice {
+        target: ManageTarget {
+            server_index: target.server_index,
+            session_id: target.session_id.clone(),
+            scope: ManageScope::Block(target.block_id.clone()),
+        },
+        server_name: session.server_name.clone(),
+        display: format!("{} / {leaf_label}", session.display_name()),
+        leaf_label,
+        detail,
+        initial_label: target.block_label.clone().unwrap_or_default(),
+    }
+}
+
+fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
 }
 
 /// Rows of list in a dialog with nothing to pick: the New window hint, or the
@@ -281,7 +565,7 @@ pub(super) fn dialog_chrome(has_input: bool) -> u16 {
 }
 
 /// Rows of list a dialog over `area` shows, or `None` when it does not fit.
-pub(super) fn dialog_list_height(area: Rect, rows: usize, has_input: bool) -> Option<u16> {
+fn dialog_list_height(area: Rect, rows: usize, has_input: bool) -> Option<u16> {
     let chrome = dialog_chrome(has_input);
     if area.width < 16 || area.height < chrome + 1 {
         return None;
@@ -462,6 +746,35 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         assert_eq!(send_key(app, code, modifiers), vec![]);
+    }
+
+    /// At 80x14 the kill dialog shows six rows of its tree, and the New Window
+    /// dialog five.
+    #[test]
+    fn a_dialog_with_one_host_keeps_its_cursor_on_screen() {
+        let servers = test_servers(&["local"]);
+        let sessions: Vec<_> = (0..12)
+            .map(|index| SessionChoice {
+                server_index: 0,
+                server_name: "local".to_owned(),
+                session_id: format!("session:{index}"),
+                label: format!("name{index}"),
+            })
+            .collect();
+        for key in ['k', 't'] {
+            let mut app = App::new(Vec::new(), sessions.clone(), servers.clone());
+            press(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            for index in 1..12 {
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                let rows = render_rows(&mut app, 80, 14);
+                let cursor = format!("name{index} ");
+                assert!(
+                    row_selected(&rows, &cursor),
+                    "Ctrl-{key} on {cursor}: {:#?}",
+                    rows.iter().map(|row| &row.text).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     fn origin(app: &mut App, area: Rect) -> usize {

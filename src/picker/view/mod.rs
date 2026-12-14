@@ -10,11 +10,10 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, AttachView, Mode, TextInput};
-use super::listing::{FrameLayout, Listing};
+use super::listing::{FrameLayout, Listing, StatusKind};
 use super::theme::Theme;
 
 pub(super) fn render(f: &mut Frame, state: &App, listing: &Listing, theme: &Theme) {
-    let status = status_line(state);
     let FrameLayout {
         framed,
         header,
@@ -24,11 +23,18 @@ pub(super) fn render(f: &mut Frame, state: &App, listing: &Listing, theme: &Them
         footer,
     } = listing.layout;
 
+    // The same fact that `App::prepare` keeps as `dialog_hidden`, read from
+    // the listing that this frame draws.
+    let dialog_hidden = listing
+        .dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.height.is_none());
+
     if let Some(header) = header {
         render_header(f, header, state, theme);
     }
     if let Some(filter) = filter {
-        render_filter(f, filter, state, theme);
+        render_filter(f, filter, state, dialog_hidden, theme);
     }
 
     if let (Mode::Forwards(view), Some(rows)) = (&state.mode, &listing.forwards) {
@@ -46,88 +52,17 @@ pub(super) fn render(f: &mut Frame, state: &App, listing: &Listing, theme: &Them
         dialog::render(f, body, state, dialog, theme);
     }
 
-    if let (Some((text, kind)), Some(area)) = (status, status_area) {
-        render_status(f, area, &text, kind, theme);
+    if let (Some((text, kind)), Some(area)) = (&listing.status, status_area) {
+        render_status(f, area, text, *kind, theme);
     }
-    render_footer(f, footer, state, listing.dialog.is_some(), theme);
-}
-
-#[derive(Clone, Copy)]
-enum StatusKind {
-    Info,
-    Error,
-}
-
-fn status_line(state: &App) -> Option<(String, StatusKind)> {
-    if let Some(busy) = &state.busy {
-        return Some((one_line(busy), StatusKind::Info));
-    }
-    if let Some(feedback) = &state.feedback {
-        return Some((
-            one_line(&feedback.text),
-            if feedback.is_error {
-                StatusKind::Error
-            } else {
-                StatusKind::Info
-            },
-        ));
-    }
-    if let Mode::Forwards(view) = &state.mode
-        && let Some(error) = &view.error
-    {
-        return Some((one_line(error), StatusKind::Error));
-    }
-    let loading = (!state.loading.is_empty())
-        .then(|| format_loading(&state.loading, state.loading_is_refresh));
-    if let Some(warning) = format_warnings(state.discovery_warnings.as_slice()) {
-        return Some((
-            match loading {
-                Some(loading) => format!("{warning} · {loading}"),
-                None => warning,
-            },
-            StatusKind::Error,
-        ));
-    }
-    if let Some(loading) = loading {
-        return Some((loading, StatusKind::Info));
-    }
-    state
-        .refreshing
-        .then(|| ("Refreshing…".to_owned(), StatusKind::Info))
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(super) fn format_warnings(warnings: &[String]) -> Option<String> {
-    let first = warnings.first()?;
-    Some(match warnings.len() {
-        1 => first.clone(),
-        len => {
-            let rest = len - 1;
-            format!(
-                "{first} (and {rest} more server warning{})",
-                if rest == 1 { "" } else { "s" }
-            )
-        }
-    })
-}
-
-fn format_loading(servers: &[String], is_refresh: bool) -> String {
-    let prefix = if is_refresh {
-        "Refreshing"
-    } else {
-        "Connecting to"
-    };
-    match servers {
-        [] => format!("{prefix}…"),
-        [one] => format!("{prefix} {one}…"),
-        [first, second] => format!("{prefix} {first}, {second}…"),
-        [first, second, rest @ ..] => {
-            format!("{prefix} {first}, {second}, +{} more…", rest.len())
-        }
-    }
+    render_footer(
+        f,
+        footer,
+        state,
+        listing.dialog.is_some(),
+        dialog_hidden,
+        theme,
+    );
 }
 
 fn render_header(f: &mut Frame, area: Rect, state: &App, theme: &Theme) {
@@ -215,7 +150,12 @@ fn filter_title(state: &App) -> &'static str {
     }
 }
 
-fn input_context(state: &App) -> (String, Option<&TextInput>) {
+fn input_context(state: &App, dialog_hidden: bool) -> (String, Option<&TextInput>) {
+    // A dialog that the frame has no room for takes no Enter, so the box
+    // keeps the list's own prompt rather than the dialog's instruction.
+    if dialog_hidden {
+        return ("Filter: ".to_owned(), Some(&state.attach_input));
+    }
     match &state.mode {
         Mode::Attach => ("Filter: ".to_owned(), Some(&state.attach_input)),
         // The dialog draws its own input row, so the filter box only labels it.
@@ -225,10 +165,10 @@ fn input_context(state: &App) -> (String, Option<&TextInput>) {
             if input.is_some() {
                 ("Type the new name, then press Enter".to_owned(), None)
             } else {
-                ("Press Enter to rename the selection".to_owned(), None)
+                (press_enter(state, "rename"), None)
             }
         }
-        Mode::Kill { .. } => ("Press Enter to kill the selection".to_owned(), None),
+        Mode::Kill { .. } => (press_enter(state, "kill"), None),
         Mode::Forwards(view) => match &view.custom_input {
             Some(input) => ("Forward spec: ".to_owned(), Some(input)),
             None => (
@@ -239,7 +179,17 @@ fn input_context(state: &App) -> (String, Option<&TextInput>) {
     }
 }
 
-fn render_filter(f: &mut Frame, area: Rect, state: &App, theme: &Theme) {
+/// The first Enter only acknowledges a cursor that moved by itself.
+fn press_enter(state: &App, verb: &str) -> String {
+    let times = if state.mode.confirm_waits() {
+        " twice"
+    } else {
+        ""
+    };
+    format!("Press Enter{times} to {verb} the selection")
+}
+
+fn render_filter(f: &mut Frame, area: Rect, state: &App, dialog_hidden: bool, theme: &Theme) {
     let block = Block::bordered()
         .border_style(theme.border(true))
         .title(Line::from(vec![
@@ -252,7 +202,7 @@ fn render_filter(f: &mut Frame, area: Rect, state: &App, theme: &Theme) {
     if inner.height == 0 || inner.width < 2 {
         return;
     }
-    let (prompt, input) = input_context(state);
+    let (prompt, input) = input_context(state, dialog_hidden);
     let available = usize::from(inner.width).saturating_sub(prompt.width());
     let row = Rect::new(inner.x, inner.y, inner.width, 1);
     match input {
@@ -291,8 +241,24 @@ fn render_status(f: &mut Frame, area: Rect, text: &str, kind: StatusKind, theme:
     );
 }
 
-fn render_footer(f: &mut Frame, area: Rect, state: &App, dialog_open: bool, theme: &Theme) {
-    let bindings: &[(&str, &str)] = if dialog_open {
+fn render_footer(
+    f: &mut Frame,
+    area: Rect,
+    state: &App,
+    dialog_open: bool,
+    dialog_hidden: bool,
+    theme: &Theme,
+) {
+    // Only Esc acts on a dialog that is not drawn.
+    let bindings: &[(&str, &str)] = if dialog_hidden {
+        &[("Esc", "cancel")]
+    } else if dialog_open && state.mode.confirm_waits() {
+        &[
+            ("Enter twice", "confirm"),
+            ("Tab", "next"),
+            ("Esc", "cancel"),
+        ]
+    } else if dialog_open {
         &[("Enter", "confirm"), ("Tab", "next"), ("Esc", "cancel")]
     } else {
         match &state.mode {

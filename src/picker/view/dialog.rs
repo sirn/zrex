@@ -5,15 +5,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::super::app::{App, ManageChoice, Mode, TextInput};
-use super::super::listing::{DialogListing, FIXED_DIALOG_ROWS, dialog_chrome, dialog_list_height};
+use super::super::app::{App, ListCursor, ManageChoice, Mode, TextInput};
+use super::super::listing::{DialogListing, DialogRows, FIXED_DIALOG_ROWS, dialog_chrome};
 use super::super::style::{
     styled_scope_row, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
 };
 use super::super::theme::Theme;
-use super::super::tree::{
-    ManageTreeLine, SessionTreeLine, build_manage_tree_lines, build_session_tree_lines,
-};
+use super::super::tree::{ManageTreeLine, SessionTreeLine};
 use super::rows;
 
 pub(super) fn render(
@@ -23,149 +21,140 @@ pub(super) fn render(
     listing: &DialogListing,
     theme: &Theme,
 ) {
+    let Some(height) = listing.height else {
+        return;
+    };
     let columns = usize::from(modal_width(area)).saturating_sub(4);
-    let DialogListing { choices, first } = listing;
-    let first = *first;
-    match &state.mode {
-        Mode::NewSession {
-            server_index,
-            input,
-            ..
-        } => {
-            let lines: Vec<Line<'static>> = state
-                .server_names()
-                .iter()
-                .enumerate()
-                .map(|(index, name)| {
-                    let active = index == *server_index;
-                    rows::line(
-                        &styled_server_row(name, columns),
-                        &[],
-                        active,
-                        columns,
-                        theme,
-                    )
-                })
-                .collect();
-            dialog(
-                f,
-                area,
-                theme,
-                "New session",
-                lines,
-                first,
-                Some(("Name: ", input)),
+    let picked = listing.selected.map(|index| &listing.choices[index]);
+    let (title, input, hints) = match &state.mode {
+        Mode::NewSession { server, input, .. } => (
+            "New session".to_owned(),
+            Some(("Name: ", input)),
+            confirm_hint(
+                server,
+                "create here",
                 "Enter create · Tab server · Esc cancel",
-            );
-        }
-        Mode::NewWindow {
-            session_index,
-            input,
-            ..
-        } => {
-            let mut lines = Vec::new();
-            if state.sessions.len() > 1 {
-                for entry in &build_session_tree_lines(&state.sessions) {
-                    match entry {
-                        SessionTreeLine::Host { name } => {
-                            lines.push(rows::line(
-                                &styled_server_row(name, columns),
-                                &[],
-                                false,
-                                columns,
-                                theme,
-                            ));
-                        }
-                        SessionTreeLine::Session {
-                            index,
-                            name,
-                            is_last,
-                        } => {
-                            let active = *index == *session_index;
-                            lines.push(rows::line(
-                                &styled_tree_session_row(name, *is_last, columns),
-                                &[],
-                                active,
-                                columns,
-                                theme,
-                            ));
-                        }
-                    }
-                }
-            } else {
-                let hint: [_; FIXED_DIALOG_ROWS] = [rows::hint(
-                    "Type a window name, or press Enter for a default name",
-                    theme,
-                )];
-                lines.extend(hint);
-            }
-            dialog(
-                f,
-                area,
-                theme,
-                "New window",
-                lines,
-                first,
-                Some(("Name: ", input)),
+            ),
+        ),
+        Mode::NewWindow { session, input, .. } => (
+            "New window".to_owned(),
+            Some(("Name: ", input)),
+            confirm_hint(
+                session,
+                "create here",
                 "Enter create · Tab session · Esc cancel",
-            );
+            ),
+        ),
+        // Step two is its own dialog: the picked scope alone above the name
+        // box, so the list cannot be mistaken for still being navigable.
+        Mode::Rename {
+            input: Some(input), ..
+        } => {
+            let Some(choice) = picked else {
+                return;
+            };
+            let scope = choice.target.scope.label().to_lowercase();
+            (
+                format!("Rename {scope}"),
+                Some(("Name: ", input)),
+                "Enter rename · Esc back".to_owned(),
+            )
         }
         Mode::Rename {
-            selected, input, ..
-        } => match input {
-            // Step two is its own dialog: the picked scope alone above the name
-            // box, so the list cannot be mistaken for still being navigable.
-            Some(input) => {
-                let Some(choice) = choices.get(*selected) else {
-                    return;
-                };
-                let scope = choice.target.scope.label().to_lowercase();
-                let lines: [_; FIXED_DIALOG_ROWS] = [rows::line(
-                    &styled_scope_row(&manage_tag(choice), &choice.display, "", columns),
+            selected: cursor, ..
+        } => (
+            "Rename".to_owned(),
+            None,
+            confirm_hint(
+                &cursor.row,
+                "rename this one",
+                "Enter name · ↑↓ select · Esc cancel",
+            ),
+        ),
+        Mode::Kill {
+            selected: cursor, ..
+        } => (
+            "Kill".to_owned(),
+            None,
+            confirm_hint(
+                &cursor.row,
+                "kill this one",
+                "Enter kill · ↑↓ select · Esc cancel",
+            ),
+        ),
+        Mode::Attach | Mode::Forwards(_) => return,
+    };
+    let lines = list_lines(listing, picked, columns, theme);
+    dialog(
+        f,
+        area,
+        theme,
+        &title,
+        lines,
+        listing.first,
+        height,
+        input,
+        &hints,
+    );
+}
+
+/// Draws the rows that the listing built for the dialog's list.
+fn list_lines(
+    listing: &DialogListing,
+    picked: Option<&ManageChoice>,
+    columns: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let active = |row: usize| listing.selected_row == Some(row);
+    match &listing.rows {
+        DialogRows::Servers(names) => names
+            .iter()
+            .enumerate()
+            .map(|(row, name)| {
+                let spans = styled_server_row(name, columns);
+                rows::line(&spans, &[], active(row), columns, theme)
+            })
+            .collect(),
+        DialogRows::Sessions(lines) => lines
+            .iter()
+            .enumerate()
+            .map(|(row, line)| match line {
+                SessionTreeLine::Host { name } => rows::line(
+                    &styled_server_row(name, columns),
                     &[],
                     false,
                     columns,
                     theme,
-                )];
-                dialog(
-                    f,
-                    area,
-                    theme,
-                    &format!("Rename {scope}"),
-                    lines.into(),
-                    first,
-                    Some(("Name: ", input)),
-                    "Enter rename · Esc back",
-                );
-            }
-            None => {
-                let lines = manage_lines(choices, *selected, columns, theme);
-                dialog(
-                    f,
-                    area,
-                    theme,
-                    "Rename",
-                    lines,
-                    first,
-                    None,
-                    "Enter name · ↑↓ select · Esc cancel",
-                );
-            }
-        },
-        Mode::Kill { selected, .. } => {
-            let lines = manage_lines(choices, *selected, columns, theme);
-            dialog(
-                f,
-                area,
+                ),
+                SessionTreeLine::Session { name, is_last, .. } => {
+                    let spans = styled_tree_session_row(name, *is_last, columns);
+                    rows::line(&spans, &[], active(row), columns, theme)
+                }
+            })
+            .collect(),
+        DialogRows::Hint => {
+            let hint: [_; FIXED_DIALOG_ROWS] = [rows::hint(
+                "Type a window name, or press Enter for a default name",
                 theme,
-                "Kill",
-                lines,
-                first,
-                None,
-                "Enter kill · ↑↓ select · Esc cancel",
-            );
+            )];
+            hint.into()
         }
-        Mode::Attach | Mode::Forwards(_) => {}
+        DialogRows::Picked => picked
+            .iter()
+            .map(|choice| {
+                let spans = styled_scope_row(&manage_tag(choice), &choice.display, "", columns);
+                rows::line(&spans, &[], false, columns, theme)
+            })
+            .collect(),
+        DialogRows::Scopes(lines) => manage_lines(&listing.choices, lines, active, columns, theme),
+    }
+}
+
+/// The `usual` hint, or the one that says why Enter needs another press.
+fn confirm_hint(cursor: &ListCursor, action: &str, usual: &str) -> String {
+    match cursor.confirm_again {
+        Some(gone) => format!("{gone} gone · Enter again to {action} · Esc cancel"),
+        None => usual.to_owned(),
     }
 }
 
@@ -184,15 +173,16 @@ fn manage_tag(choice: &ManageChoice) -> String {
 /// of scopes hides that.
 fn manage_lines(
     choices: &[ManageChoice],
-    selected: usize,
+    lines: &[ManageTreeLine],
+    active: impl Fn(usize) -> bool,
     columns: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in &build_manage_tree_lines(choices) {
+    let mut rendered = Vec::new();
+    for (row, entry) in lines.iter().enumerate() {
         match entry {
             ManageTreeLine::Host { name } => {
-                lines.push(rows::line(
+                rendered.push(rows::line(
                     &styled_server_row(name, columns),
                     &[],
                     false,
@@ -201,7 +191,6 @@ fn manage_lines(
                 ));
             }
             ManageTreeLine::Choice { index, prefix } => {
-                let active = *index == selected;
                 let choice = &choices[*index];
                 let spans = styled_tree_manage_row(
                     prefix,
@@ -210,11 +199,11 @@ fn manage_lines(
                     &choice.detail,
                     columns,
                 );
-                lines.push(rows::line(&spans, &[], active, columns, theme));
+                rendered.push(rows::line(&spans, &[], active(row), columns, theme));
             }
         }
     }
-    lines
+    rendered
 }
 
 fn modal_width(area: Rect) -> u16 {
@@ -229,15 +218,17 @@ fn dialog(
     title: &str,
     lines: Vec<Line<'static>>,
     first: usize,
+    body_height: u16,
     input: Option<(&str, &TextInput)>,
     hints: &str,
 ) {
-    let Some(body_height) = dialog_list_height(area, lines.len(), input.is_some()) else {
+    let height = body_height + dialog_chrome(input.is_some());
+    // The listing can be from a larger terminal than this frame.
+    if area.width < 16 || area.height < height {
         return;
-    };
+    }
     dim(f, area);
     let width = modal_width(area);
-    let height = body_height + dialog_chrome(input.is_some());
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height.saturating_sub(height)) / 2,

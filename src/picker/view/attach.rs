@@ -49,14 +49,8 @@ fn build(
     visible: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    if app.targets.is_empty() {
-        return vec![rows::hint(&empty_message(app), theme)];
-    }
-    if app.view == AttachView::Agents && !app.has_agents() {
-        return vec![rows::hint(
-            "No active agents — press Esc or Ctrl-G for the windows tab",
-            theme,
-        )];
+    if let Some(hint) = &listing.hint {
+        return vec![rows::hint(hint, theme)];
     }
 
     let nested = is_nested(app);
@@ -132,19 +126,4 @@ fn tab_title(view: AttachView) -> String {
     let mut title: String = label.chars().take(1).flat_map(char::to_uppercase).collect();
     title.push_str(&label[1..]);
     title
-}
-
-fn empty_message(state: &App) -> String {
-    if state.servers.is_empty() {
-        if state.loading.is_empty() {
-            "No reachable servers — press Esc to quit".to_owned()
-        } else {
-            "Waiting for servers to respond…".to_owned()
-        }
-    } else if state.sessions.is_empty() {
-        "No sessions yet — press Ctrl-N to create one".to_owned()
-    } else {
-        "No open windows — Ctrl-T new window, Ctrl-N new session, Ctrl-R rename, Ctrl-K kill"
-            .to_owned()
-    }
 }

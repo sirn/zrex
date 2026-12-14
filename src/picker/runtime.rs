@@ -86,7 +86,9 @@ pub(super) async fn run(
         .run_until(async {
             let tty = RawModeGuard::enter()?;
             let mut runtime = Runtime::new(tty, app, loaded, detach_key, forwards)?;
-            runtime.start();
+            if let Some(exit) = runtime.start().await? {
+                return Ok(exit);
+            }
             loop {
                 if let Some(exit) = runtime.pump().await? {
                     return Ok(exit);
@@ -156,14 +158,15 @@ impl<'a, T: Tty> Runtime<'a, T> {
         Ok(runtime)
     }
 
-    fn start(&mut self) {
-        // The one effect this asks for is the pass that starts here. It runs
-        // now rather than through `pump`, which would wait for a message first.
+    /// Starts the first pass now rather than through `pump`, which would wait
+    /// for a message first.
+    async fn start(&mut self) -> Result<Option<RunExit>> {
         let msg = Msg::Start {
             has_configured_sources: self.loaded.has_configured_sources,
         };
-        self.app.update(msg, &mut Vec::new());
-        self.discover();
+        let mut effects = Vec::new();
+        self.app.update(msg, &mut effects);
+        self.execute_all(effects).await
     }
 
     fn send(&self, msg: Msg) {
@@ -182,19 +185,17 @@ impl<'a, T: Tty> Runtime<'a, T> {
         if self.app.update(msg, &mut effects) {
             self.paint()?;
         }
-        for effect in effects {
-            if let Some(exit) = self.execute(effect).await? {
-                return Ok(Some(exit));
-            }
+        if let Some(exit) = self.execute_all(effects).await? {
+            return Ok(Some(exit));
         }
-        if !self.app.discovering && self.app.is_attach_mode() && self.app.refresh_at.is_none() {
+        if !self.app.discovering && self.app.refresh_at.is_none() {
             self.app.refresh_at = Some(Instant::now() + AUTO_REFRESH_INTERVAL);
         }
         Ok(None)
     }
 
     async fn next_msg(&mut self) -> io::Result<Msg> {
-        let refresh_at = self.app.refresh_at.filter(|_| self.app.is_attach_mode());
+        let refresh_at = self.app.refresh_at;
         let refresh_due = async {
             match refresh_at {
                 Some(at) => sleep_until(at.into()).await,
@@ -222,13 +223,22 @@ impl<'a, T: Tty> Runtime<'a, T> {
         }
     }
 
+    /// Runs effects in order, and stops at the first that ends the picker.
+    async fn execute_all(&mut self, effects: Vec<Effect>) -> Result<Option<RunExit>> {
+        for effect in effects {
+            if let Some(exit) = self.execute(effect).await? {
+                return Ok(Some(exit));
+            }
+        }
+        Ok(None)
+    }
+
     async fn execute(&mut self, effect: Effect) -> Result<Option<RunExit>> {
         match effect {
             Effect::Quit => return Ok(Some(RunExit::Quit)),
             Effect::NoServer => return Ok(Some(RunExit::NoServer)),
             Effect::Attach(selection) => return self.attach(selection).await,
-            // The model keeps whether this pass is silent.
-            Effect::Discover { .. } => self.discover(),
+            Effect::Discover => self.discover(),
             Effect::RestoreForwards { server, live } => self.restore_forwards(server, live).await,
             Effect::Manage(op) => {
                 self.begin_action();
@@ -244,12 +254,6 @@ impl<'a, T: Tty> Runtime<'a, T> {
                 self.begin_action();
                 let outcome = run_forwards_action(&self.app, self.forwards, action).await;
                 self.finish_action(Msg::ForwardDone(outcome))?;
-            }
-            Effect::OpenBrowser(url) => {
-                let outcome = self
-                    .forwards
-                    .outcome(Some(open_browser_url(&url)), Vec::new());
-                self.send(Msg::ForwardDone(outcome));
             }
         }
         Ok(None)
@@ -951,7 +955,7 @@ mod tests {
             assert_eq!(rt.app.busy, None);
             assert_eq!(terminal.screens_opened.get(), 1, "Enter attached nothing");
             if opening.last() == Some(&ENTER) {
-                assert!(rt.app.is_attach_mode());
+                assert!(matches!(rt.app.mode, Mode::Attach));
                 assert!(rt.app.feedback.as_ref().is_some_and(|f| f.is_error));
             } else {
                 let Mode::Forwards(view) = &rt.app.mode else {
@@ -1304,7 +1308,7 @@ mod tests {
                 let mut fixture = Fixture::new(vec![server("theia", &address)]);
                 let terminal = fixture.terminal.clone();
                 let mut rt = fixture.runtime();
-                rt.start();
+                assert_eq!(rt.start().await.expect("start"), None);
                 assert_eq!(pump(&mut rt).await, None);
                 assert_eq!(terminal.frame_count(), 1);
                 assert!(terminal.last_frame().contains("Connecting to theia…"));
@@ -1322,7 +1326,7 @@ mod tests {
                     let mut fixture = Fixture::new(Vec::new());
                     fixture.loaded.has_configured_sources = has_configured_sources;
                     let mut rt = fixture.runtime();
-                    rt.start();
+                    assert_eq!(rt.start().await.expect("start"), None);
                     assert_eq!(pump(&mut rt).await, None, "the pass started");
                     assert_eq!(pump(&mut rt).await, exit);
                 }
@@ -1349,7 +1353,7 @@ mod tests {
                     }
                 });
                 let mut rt = fixture.runtime();
-                rt.start();
+                assert_eq!(rt.start().await.expect("start"), None);
                 // Nothing listens here, so the attach fails on any host.
                 let gone = "http://127.0.0.1:1".parse().unwrap();
                 rt.send(connected(rt.app.discovery_epoch, &gone, &["block:1"]));
@@ -1393,7 +1397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_waits_while_a_dialog_is_open() {
+    async fn discovery_lands_while_a_dialog_is_open() {
         let mut fixture = Fixture::new(Vec::new());
         let terminal = fixture.terminal.clone();
         let mut rt = fixture.runtime();
@@ -1405,16 +1409,16 @@ mod tests {
         let epoch = rt.app.discovery_epoch;
         rt.send(connected(epoch, &address, &["block:1", "block:2"]));
         assert_eq!(pump(&mut rt).await, None);
-        assert_eq!(rt.app.targets.len(), 1);
+        assert_eq!(rt.app.targets.len(), 2);
+        assert!(matches!(rt.app.mode, Mode::Kill { .. }));
 
         terminal.type_keys(&[ESC]);
         assert_eq!(pump(&mut rt).await, None);
-        assert_eq!(rt.app.targets.len(), 2);
         assert!(terminal.last_frame().contains("block:2"));
     }
 
     #[tokio::test]
-    async fn the_auto_refresh_waits_for_the_list_and_stays_silent() {
+    async fn the_auto_refresh_runs_behind_a_dialog_and_stays_silent() {
         LocalSet::new()
             .run_until(async {
                 let mut fixture = Fixture::new(Vec::new());
@@ -1428,10 +1432,6 @@ mod tests {
                 assert_eq!(pump(&mut rt).await, None);
                 let due = Instant::now();
                 rt.app.refresh_at = Some(due);
-                assert_eq!(pump(&mut rt).await, None);
-                assert_eq!(rt.app.refresh_at, Some(due), "a dialog holds it back");
-
-                terminal.type_keys(&[ESC]);
                 while rt.app.refresh_at == Some(due) {
                     assert_eq!(pump(&mut rt).await, None);
                 }
@@ -1441,6 +1441,7 @@ mod tests {
                     assert_eq!(pump(&mut rt).await, None);
                 }
                 assert_eq!(terminal.frame_count(), before);
+                assert!(matches!(rt.app.mode, Mode::Kill { .. }));
             })
             .await;
     }
