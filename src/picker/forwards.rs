@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use super::state::TextInput;
+use super::app::TextInput;
 use crate::forward::spec::{Direction, ForwardSpec, parse_forward_spec};
 use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardState, list_server_forwards};
 use crate::rex::control::Control;

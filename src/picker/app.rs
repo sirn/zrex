@@ -1,14 +1,20 @@
-use std::collections::HashSet;
+//! The picker's model: `App` holds what the picker knows, `Msg` is what can
+//! happen to it, and `Effect` is what it asks its caller to do in return.
 
-use crossterm::event::{KeyCode, KeyModifiers};
+mod keys;
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
 use super::ServerDiscoveryEvent;
-use super::forwards::{ForwardsAction, ForwardsKeyResult, ForwardsView};
-use super::keys::{is_ctrl_c, is_detach_key, is_quit_key};
+use super::forwards::{ForwardsAction, ForwardsView};
 use super::listing::{self, Listing};
+use super::manage::ManageOp;
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
 use crate::config::{DetachKey, PickerLayout};
 use crate::forward::tunnel::ForwardEntry;
@@ -26,9 +32,87 @@ pub(super) struct FocusTarget {
     pub(super) block_id: String,
 }
 
+/// Everything that can happen to the model.
+#[derive(Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "the old loop only sends keys")]
+pub(super) enum Msg {
+    Key(KeyEvent),
+    Resize(Rect),
+    Tick,
+    RefreshDue,
+    Discovery(DiscoveryMsg),
+    Forwards(ForwardsMsg),
+    Attached(AttachOutcome),
+    ManageDone(Feedback),
+    ForwardDone(ForwardOutcome),
+}
+
+/// What `update` asks its caller to do, since the model does no I/O itself.
+#[derive(Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "keys do not ask for every effect")]
+pub(super) enum Effect {
+    Discover {
+        refresh: bool,
+    },
+    RestoreForwards {
+        server: String,
+        live: HashSet<String>,
+    },
+    Attach(AttachSelection),
+    Manage(ManageOp),
+    OpenForwards(ForwardsTarget),
+    Forward(ForwardsAction),
+    OpenBrowser(String),
+    Quit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[expect(
+    dead_code,
+    reason = "discovery still reaches the model outside `update`"
+)]
+pub(super) enum DiscoveryMsg {
+    Started,
+    Finished,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "forwards still reach the model outside `update`")]
+pub(super) enum ForwardsMsg {
+    Pruned { active: usize, closed: Vec<String> },
+    Restored { server: String, feedback: Feedback },
+}
+
+/// What a finished forwards action changed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ForwardOutcome {
+    pub(super) feedback: Feedback,
+    pub(super) closed: Vec<String>,
+    pub(super) active: usize,
+}
+
+/// How an attached block gave the terminal back.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AttachOutcome {
+    Quit,
+    Return {
+        focus: Option<FocusTarget>,
+        feedback: Option<Feedback>,
+    },
+}
+
+impl AttachOutcome {
+    pub(super) fn with_feedback(text: String, is_error: bool) -> Self {
+        Self::Return {
+            focus: None,
+            feedback: Some(Feedback { text, is_error }),
+        }
+    }
+}
+
+/// Why the old loop's screen step gave control back.
 pub(super) enum StepEvent {
-    Cancel,
-    Selected(Selection),
+    Effects(Vec<Effect>),
     Discovery(ServerDiscoveryEvent),
     DiscoveryFinished,
     FlushPending,
@@ -49,37 +133,11 @@ pub(super) enum AttachSelection {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Selection {
-    Attach(AttachSelection),
-    Rename {
-        target: ManageTarget,
-        label: String,
-    },
-    Kill {
-        target: ManageTarget,
-    },
-    OpenForwards {
-        server_index: usize,
-        session_id: String,
-        session_label: String,
-        block_id: Option<String>,
-    },
-    Forwards(ForwardsAction),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Outcome {
-    Cancel,
-    Selected(Selection),
-}
-
-impl From<Outcome> for StepEvent {
-    fn from(outcome: Outcome) -> Self {
-        match outcome {
-            Outcome::Cancel => Self::Cancel,
-            Outcome::Selected(selection) => Self::Selected(selection),
-        }
-    }
+pub(super) struct ForwardsTarget {
+    pub(super) server_index: usize,
+    pub(super) session_id: String,
+    pub(super) session_label: String,
+    pub(super) block_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,7 +328,7 @@ pub(super) enum Mode {
     Forwards(Box<ForwardsView>),
 }
 
-pub(super) struct PickerState {
+pub(super) struct App {
     pub(super) targets: Vec<Target>,
     pub(super) sessions: Vec<SessionChoice>,
     pub(super) servers: Vec<String>,
@@ -297,9 +355,12 @@ pub(super) struct PickerState {
     /// the list shows under each host.
     pub(super) forwards: Vec<(usize, ForwardEntry)>,
     detach_key: DetachKey,
+    size: Rect,
+    #[expect(dead_code, reason = "the old loop keeps the refresh deadline itself")]
+    refresh_at: Option<Instant>,
 }
 
-impl PickerState {
+impl App {
     pub(super) fn new(
         targets: Vec<Target>,
         sessions: Vec<SessionChoice>,
@@ -329,9 +390,24 @@ impl PickerState {
             active_forwards_count: 0,
             forwards: Vec::new(),
             detach_key: DetachKey::default(),
+            size: Rect::ZERO,
+            refresh_at: None,
         };
         state.rematch();
         state
+    }
+
+    /// Applies `msg` and pushes what it asks for onto `effects`. The caller
+    /// redraws the frame when this returns true.
+    pub(super) fn update(&mut self, msg: Msg, effects: &mut Vec<Effect>) -> bool {
+        match msg {
+            Msg::Key(key) => keys::update_key(self, key, effects),
+            Msg::Resize(size) => {
+                self.size = size;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Derives the frame for `area` and keeps what later keys depend on: the
@@ -635,7 +711,8 @@ impl PickerState {
             .unwrap_or(0)
     }
 
-    fn open_forwards_selection(&self) -> Option<Selection> {
+    /// The selected row's scope, or the first session when no row matches.
+    fn forwards_target(&self) -> Option<ForwardsTarget> {
         if let Some(&target_index) = self.match_targets.get(self.attach_selected) {
             let target = &self.targets[target_index];
             let session_label = self
@@ -643,7 +720,7 @@ impl PickerState {
                 .get(target.session_index)
                 .map(|s| s.label.clone())
                 .unwrap_or_else(|| target.session_id.clone());
-            return Some(Selection::OpenForwards {
+            return Some(ForwardsTarget {
                 server_index: target.server_index,
                 session_id: target.session_id.clone(),
                 session_label,
@@ -651,7 +728,7 @@ impl PickerState {
             });
         }
         let session = self.sessions.first()?;
-        Some(Selection::OpenForwards {
+        Some(ForwardsTarget {
             server_index: session.server_index,
             session_id: session.session_id.clone(),
             session_label: session.label.clone(),
@@ -824,344 +901,6 @@ impl PickerState {
         let default_selected = if target.window_block_count > 1 { 2 } else { 1 };
         Some((choices, default_selected))
     }
-
-    pub(super) fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Outcome> {
-        self.feedback = None;
-        self.discovery_warnings.clear();
-        self.pending_focus = None;
-        if matches!(self.mode, Mode::Forwards(_)) {
-            if is_ctrl_c(code, modifiers) {
-                return Some(Outcome::Cancel);
-            }
-            if is_detach_key(code, modifiers, self.detach_key) {
-                if let Mode::Forwards(view) = &mut self.mode {
-                    if view.custom_input.is_some() {
-                        view.custom_input = None;
-                    } else {
-                        self.mode = Mode::Attach;
-                    }
-                }
-                return None;
-            }
-        } else if is_quit_key(code, modifiers, self.detach_key) {
-            return Some(Outcome::Cancel);
-        }
-        match &mut self.mode {
-            Mode::Attach => match (code, modifiers) {
-                (KeyCode::Esc, _) => {
-                    if self.view == AttachView::Agents {
-                        self.set_view(AttachView::All);
-                        None
-                    } else {
-                        Some(Outcome::Cancel)
-                    }
-                }
-                (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
-                    let next = match self.view {
-                        AttachView::All => AttachView::Agents,
-                        AttachView::Agents => AttachView::All,
-                    };
-                    self.set_view(next);
-                    None
-                }
-                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                    self.set_layout(self.layout.toggle());
-                    None
-                }
-                (KeyCode::Left, _) => {
-                    self.set_view(self.view.step(false));
-                    None
-                }
-                (KeyCode::Right, _) => {
-                    self.set_view(self.view.step(true));
-                    None
-                }
-                (KeyCode::Enter, _) if self.match_count() > 0 => {
-                    Some(Outcome::Selected(Selection::Attach(
-                        AttachSelection::Existing(self.match_targets[self.attach_selected]),
-                    )))
-                }
-                (KeyCode::Char('n'), KeyModifiers::CONTROL) if !self.servers.is_empty() => {
-                    let server_index = self.default_server_index();
-                    self.mode = Mode::NewSession {
-                        server_index,
-                        first: 0,
-                        input: TextInput::default(),
-                    };
-                    None
-                }
-                (KeyCode::Char('t'), KeyModifiers::CONTROL) if !self.sessions.is_empty() => {
-                    let session_index = self.default_session_index();
-                    self.mode = Mode::NewWindow {
-                        session_index,
-                        first: 0,
-                        input: TextInput::default(),
-                    };
-                    None
-                }
-                (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-                    if let Some((choices, selected)) = self.build_manage_choices(false) {
-                        self.mode = Mode::Rename {
-                            choices,
-                            selected,
-                            first: 0,
-                            input: None,
-                        };
-                    }
-                    None
-                }
-                (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
-                    if let Some((choices, selected)) = self.build_manage_choices(true) {
-                        self.mode = Mode::Kill {
-                            choices,
-                            selected,
-                            first: 0,
-                        };
-                    }
-                    None
-                }
-                (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                    self.open_forwards_selection().map(Outcome::Selected)
-                }
-                (KeyCode::Up | KeyCode::BackTab, _) if self.match_count() > 0 => {
-                    let count = self.match_count();
-                    step_selection(&mut self.attach_selected, count, false);
-                    None
-                }
-                (KeyCode::Down | KeyCode::Tab, _) if self.match_count() > 0 => {
-                    let count = self.match_count();
-                    step_selection(&mut self.attach_selected, count, true);
-                    None
-                }
-                _ => {
-                    if self.attach_input.handle_key(code, modifiers) == EditOutcome::Changed {
-                        self.rematch();
-                    }
-                    None
-                }
-            },
-            Mode::NewSession {
-                server_index,
-                input,
-                ..
-            } => match (code, modifiers) {
-                (KeyCode::Esc, _) => {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Enter, _) => Some(Outcome::Selected(Selection::Attach(
-                    AttachSelection::NewSession {
-                        server_index: *server_index,
-                        label: input.trimmed_non_empty(),
-                    },
-                ))),
-                (KeyCode::Char('t'), KeyModifiers::CONTROL) if !self.sessions.is_empty() => {
-                    let chosen_server = *server_index;
-                    let session_index = self
-                        .sessions
-                        .iter()
-                        .position(|session| session.server_index == chosen_server)
-                        .unwrap_or_else(|| self.default_session_index());
-                    self.mode = Mode::NewWindow {
-                        session_index,
-                        first: 0,
-                        input: TextInput::default(),
-                    };
-                    None
-                }
-                (KeyCode::Up | KeyCode::BackTab, _) if self.servers.len() > 1 => {
-                    step_selection(server_index, self.servers.len(), false);
-                    None
-                }
-                (KeyCode::Down | KeyCode::Tab, _) if self.servers.len() > 1 => {
-                    step_selection(server_index, self.servers.len(), true);
-                    None
-                }
-                _ => {
-                    input.handle_key(code, modifiers);
-                    None
-                }
-            },
-            Mode::NewWindow {
-                session_index,
-                first,
-                input,
-            } => match (code, modifiers) {
-                (KeyCode::Esc, _) => {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                    self.layout = self.layout.toggle();
-                    *first = 0;
-                    None
-                }
-                (KeyCode::Enter, _) => Some(Outcome::Selected(Selection::Attach(
-                    AttachSelection::NewWindow {
-                        session_index: *session_index,
-                        label: input.trimmed_non_empty(),
-                    },
-                ))),
-                (KeyCode::Char('n'), KeyModifiers::CONTROL) if !self.servers.is_empty() => {
-                    let server_index = self.sessions[*session_index].server_index;
-                    self.mode = Mode::NewSession {
-                        server_index,
-                        first: 0,
-                        input: TextInput::default(),
-                    };
-                    None
-                }
-                (KeyCode::Up | KeyCode::BackTab, _) if self.sessions.len() > 1 => {
-                    step_selection(session_index, self.sessions.len(), false);
-                    None
-                }
-                (KeyCode::Down | KeyCode::Tab, _) if self.sessions.len() > 1 => {
-                    step_selection(session_index, self.sessions.len(), true);
-                    None
-                }
-                _ => {
-                    input.handle_key(code, modifiers);
-                    None
-                }
-            },
-            Mode::Rename {
-                choices,
-                selected,
-                input,
-                ..
-            } => match (code, modifiers) {
-                (KeyCode::Esc, _) => {
-                    if input.is_some() {
-                        *input = None;
-                    } else {
-                        self.mode = Mode::Attach;
-                    }
-                    None
-                }
-                (KeyCode::Enter, _) => match input {
-                    Some(input) => {
-                        let target = choices[*selected].target.clone();
-                        let label = input.text().trim().to_owned();
-                        Some(Outcome::Selected(Selection::Rename { target, label }))
-                    }
-                    None => {
-                        *input = Some(TextInput::from_text(&choices[*selected].initial_label));
-                        None
-                    }
-                },
-                (KeyCode::Up | KeyCode::BackTab, _) if input.is_none() && choices.len() > 1 => {
-                    step_selection(selected, choices.len(), false);
-                    None
-                }
-                (KeyCode::Down | KeyCode::Tab, _) if input.is_none() && choices.len() > 1 => {
-                    step_selection(selected, choices.len(), true);
-                    None
-                }
-                _ => {
-                    if let Some(input) = input {
-                        input.handle_key(code, modifiers);
-                    }
-                    None
-                }
-            },
-            Mode::Kill {
-                choices, selected, ..
-            } => match (code, modifiers) {
-                (KeyCode::Esc, _) => {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Char('n' | 'N'), mods)
-                    if mods.difference(KeyModifiers::SHIFT).is_empty() =>
-                {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                (KeyCode::Enter, _) => Some(Outcome::Selected(Selection::Kill {
-                    target: choices[*selected].target.clone(),
-                })),
-                (KeyCode::Char('y' | 'Y'), mods)
-                    if mods.difference(KeyModifiers::SHIFT).is_empty() =>
-                {
-                    Some(Outcome::Selected(Selection::Kill {
-                        target: choices[*selected].target.clone(),
-                    }))
-                }
-                (KeyCode::Char('s' | 'S'), mods)
-                    if mods.difference(KeyModifiers::SHIFT).is_empty() =>
-                {
-                    let next = if matches!(choices[*selected].target.scope, ManageScope::Session) {
-                        choices[*selected + 1..]
-                            .iter()
-                            .position(|c| matches!(c.target.scope, ManageScope::Session))
-                            .map(|offset| *selected + 1 + offset)
-                            .or_else(|| {
-                                choices
-                                    .iter()
-                                    .position(|c| matches!(c.target.scope, ManageScope::Session))
-                            })
-                    } else {
-                        choices
-                            .iter()
-                            .position(|c| matches!(c.target.scope, ManageScope::Session))
-                    };
-                    if let Some(pos) = next {
-                        *selected = pos;
-                    }
-                    None
-                }
-                (KeyCode::Char('w' | 'W'), mods)
-                    if mods.difference(KeyModifiers::SHIFT).is_empty() =>
-                {
-                    if let Some(pos) = choices
-                        .iter()
-                        .position(|c| matches!(c.target.scope, ManageScope::Window(_)))
-                    {
-                        *selected = pos;
-                    }
-                    None
-                }
-                (KeyCode::Char('b' | 'B'), mods)
-                    if mods.difference(KeyModifiers::SHIFT).is_empty() =>
-                {
-                    if let Some(pos) = choices
-                        .iter()
-                        .position(|c| matches!(c.target.scope, ManageScope::Block(_)))
-                    {
-                        *selected = pos;
-                    }
-                    None
-                }
-                (KeyCode::Up | KeyCode::BackTab, _) if choices.len() > 1 => {
-                    step_selection(selected, choices.len(), false);
-                    None
-                }
-                (KeyCode::Down | KeyCode::Tab, _) if choices.len() > 1 => {
-                    step_selection(selected, choices.len(), true);
-                    None
-                }
-                _ => None,
-            },
-            Mode::Forwards(view) => match view.handle_key(code, modifiers) {
-                ForwardsKeyResult::Handled => None,
-                ForwardsKeyResult::ExitToAttach => {
-                    self.mode = Mode::Attach;
-                    None
-                }
-                ForwardsKeyResult::Action(action) => {
-                    Some(Outcome::Selected(Selection::Forwards(action)))
-                }
-            },
-        }
-    }
-}
-
-fn step_selection(selected: &mut usize, len: usize, forward: bool) {
-    if forward {
-        *selected = (*selected + 1) % len;
-    } else {
-        *selected = (*selected + len - 1) % len;
-    }
 }
 
 fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
@@ -1189,12 +928,17 @@ fn word_distance<'a>(chars: impl Iterator<Item = &'a char>) -> usize {
 }
 
 #[cfg(test)]
-pub(super) fn type_text(state: &mut PickerState, text: &str) {
+pub(super) fn send_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    app.update(Msg::Key(KeyEvent::new(code, modifiers)), &mut effects);
+    effects
+}
+
+#[cfg(test)]
+pub(super) fn type_text(app: &mut App, text: &str) {
     for ch in text.chars() {
-        assert_eq!(
-            state.handle_key(KeyCode::Char(ch), KeyModifiers::NONE),
-            None
-        );
+        let effects = send_key(app, KeyCode::Char(ch), KeyModifiers::NONE);
+        assert_eq!(effects, vec![]);
     }
 }
 
@@ -1347,6 +1091,84 @@ mod tests {
         (targets, sessions, servers)
     }
 
+    fn app_fixture() -> App {
+        let (targets, sessions, servers) = sample_fixture();
+        App::new(targets, sessions, servers)
+    }
+
+    #[test]
+    fn enter_on_a_target_asks_for_an_attach_effect() {
+        let mut app = app_fixture();
+        let mut effects = Vec::new();
+        let changed = app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut effects,
+        );
+        assert!(changed);
+        assert_eq!(effects, vec![Effect::Attach(AttachSelection::Existing(0))]);
+    }
+
+    #[test]
+    fn ctrl_k_on_a_block_asks_for_a_kill_effect() {
+        let mut app = app_fixture();
+        app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            &mut Vec::new(),
+        );
+        let mut effects = Vec::new();
+        app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut effects,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Manage(ManageOp::Kill { .. })]
+        ));
+    }
+
+    #[test]
+    fn update_reports_when_the_frame_needs_a_redraw() {
+        let key = |code, modifiers| Msg::Key(KeyEvent::new(code, modifiers));
+        let cases = [
+            (
+                "typed character",
+                key(KeyCode::Char('o'), KeyModifiers::NONE),
+                true,
+            ),
+            ("Down", key(KeyCode::Down, KeyModifiers::NONE), true),
+            (
+                "Ctrl-K",
+                key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                true,
+            ),
+            ("Resize", Msg::Resize(Rect::new(0, 0, 80, 24)), true),
+            // Nothing drawn depends on the clock.
+            ("Tick", Msg::Tick, false),
+            ("unbound key", key(KeyCode::F(1), KeyModifiers::NONE), false),
+        ];
+        for (name, msg, redraw) in cases {
+            let mut app = app_fixture();
+            assert_eq!(app.update(msg, &mut Vec::new()), redraw, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_key_reports_a_change_only_when_the_model_changes() {
+        let mut app = app_fixture();
+        let mut effects = Vec::new();
+        let unbound = || Msg::Key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(!app.update(unbound(), &mut effects));
+
+        // Any key dismisses the feedback, which changes the frame.
+        app.set_feedback(Feedback {
+            text: "Killed block".to_owned(),
+            is_error: false,
+        });
+        assert!(app.update(unbound(), &mut effects));
+        assert_eq!(app.feedback, None);
+        assert_eq!(effects, vec![]);
+    }
+
     #[test]
     fn word_navigation_moves_across_delimiters_and_words() {
         let query = chars("  office / dev-1  ");
@@ -1379,114 +1201,122 @@ mod tests {
     #[test]
     fn ctrl_n_creates_new_session_with_default_or_custom_label_and_server_choice() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         // Highlight [office] api, then press Ctrl-N: office (index 1) is pre-selected.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
         // Tab wraps to local (index 0); type a name with surrounding spaces.
-        assert_eq!(state.handle_key(KeyCode::Tab, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Tab, KeyModifiers::NONE),
+            vec![]
+        );
         type_text(&mut state, "  scratch  ");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewSession {
-                    server_index: 0,
-                    label: Some("scratch".to_owned()),
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewSession {
+                server_index: 0,
+                label: Some("scratch".to_owned()),
+            })]
         );
 
         // Blank or whitespace-only name produces None (default Rex label).
-        let mut state = PickerState::new(targets, sessions, servers);
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "   ");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewSession {
-                    server_index: 1,
-                    label: None,
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewSession {
+                server_index: 1,
+                label: None,
+            })]
         );
     }
 
     #[test]
     fn ctrl_t_creates_new_window_in_highlighted_or_cycled_session() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         // Highlight [office] api, then press Ctrl-T: session 1 is pre-selected.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "logs");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewWindow {
-                    session_index: 1,
-                    label: Some("logs".to_owned()),
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewWindow {
+                session_index: 1,
+                label: Some("logs".to_owned()),
+            })]
         );
 
         // Can cycle to another session and submit empty name for default label.
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewWindow {
-                    session_index: 1,
-                    label: None,
-                }
-            )))
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewWindow {
+                session_index: 1,
+                label: None,
+            })]
         );
     }
 
     #[test]
     fn esc_returns_to_attach_preserving_query_and_ctrl_c_cancels_from_any_mode() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         type_text(&mut state, "api");
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "temp");
         // Esc backs out to Attach without cancelling the picker.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(1)
-            )))
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(1))]
         );
 
         // Ctrl-C cancels immediately even inside NewWindow mode.
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            Some(Outcome::Cancel)
+            send_key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            vec![Effect::Quit]
         );
     }
 
@@ -1503,14 +1333,13 @@ mod tests {
                 Some(KeyCode::Char('r')),
                 Some(KeyCode::Char('k')),
             ] {
-                let mut state =
-                    PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+                let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
                 if let Some(key) = enter_mode {
-                    assert_eq!(state.handle_key(key, KeyModifiers::CONTROL), None);
+                    assert_eq!(send_key(&mut state, key, KeyModifiers::CONTROL), vec![]);
                 }
                 assert_eq!(
-                    state.handle_key(detach_key, KeyModifiers::CONTROL),
-                    Some(Outcome::Cancel),
+                    send_key(&mut state, detach_key, KeyModifiers::CONTROL),
+                    vec![Effect::Quit],
                     "expected {detach_key:?} to cancel in mode {enter_mode:?}"
                 );
             }
@@ -1520,22 +1349,22 @@ mod tests {
     #[test]
     fn empty_server_allows_ctrl_n_and_ignores_ctrl_t() {
         let servers = vec!["local".to_owned()];
-        let mut state = PickerState::new(Vec::new(), Vec::new(), servers);
+        let mut state = App::new(Vec::new(), Vec::new(), servers);
 
         // Ctrl-T, Ctrl-R, Ctrl-K are ignored when there are no sessions.
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
 
@@ -1546,8 +1375,8 @@ mod tests {
 
         // Ctrl-N creates a session on the sole reachable server.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "dev");
         let rows = render_rows(&mut state, 80, 14);
@@ -1558,128 +1387,157 @@ mod tests {
         assert!(row_selected(&rows, "[local]"));
 
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewSession {
-                    server_index: 0,
-                    label: Some("dev".to_owned()),
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewSession {
+                server_index: 0,
+                label: Some("dev".to_owned()),
+            })]
         );
     }
 
     #[test]
     fn switching_between_new_session_and_new_window_preserves_context() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         // Open NewSession on local (index 0), move to office (index 1), then press Ctrl-T.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
         // Should land on office's session (index 1).
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::NewWindow {
-                    session_index: 1,
-                    label: None,
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::NewWindow {
+                session_index: 1,
+                label: None,
+            })]
         );
     }
 
     #[test]
     fn ctrl_r_picks_a_scope_then_asks_for_the_new_name() {
         let (targets, sessions, servers) = split_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         // Step one is a tree of scopes with no name box, whichever layout the
         // list behind it uses.
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
         let screen = render_text(&mut state, 100, 18).join("\n");
         assert!(screen.contains("[local]"), "{screen}");
         assert!(screen.contains("Enter name"), "{screen}");
         assert!(!screen.contains("Name:"), "{screen}");
         // Esc leaves the list without renaming anything.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Attach));
 
         // Split row 2.1 defaults to Block scope; Up moves to its Window ("dev")
         // without opening the name box.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
         );
-        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Up, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Rename { input: None, .. }));
 
         // Enter opens the second step, pre-filled from the picked scope.
-        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
         let screen = render_text(&mut state, 100, 18).join("\n");
         assert!(screen.contains("Rename window"), "{screen}");
         assert!(screen.contains("Name: dev"), "{screen}");
         assert!(screen.contains("Esc back"), "{screen}");
         // The list is gone, so the arrows cannot move the scope under the name.
-        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Up, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Rename { input: Some(_), .. }));
 
         // Esc steps back to the list, and again cancels.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Rename { input: None, .. }));
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Attach));
 
         // Typing happens in the second step and is trimmed on the way out.
-        let mut state = PickerState::new(targets, sessions, servers);
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "ignored");
-        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
         let screen = render_text(&mut state, 100, 18).join("\n");
         assert!(screen.contains("Rename block"), "{screen}");
         assert!(screen.contains("Name: editor"), "{screen}");
         assert_eq!(
-            state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "  backend  ");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Rename {
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Rename {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Block("block:2".to_owned()),
                 },
                 label: "backend".to_owned(),
-            }))
+            })]
         );
     }
 
     #[test]
     fn ctrl_k_kills_session_window_or_block_with_confirmation_and_shortcuts() {
         let (targets, sessions, servers) = split_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         // Highlight split row 2.1, open Kill: defaults to Block.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
 
         let rows = render_text(&mut state, 100, 14);
@@ -1699,62 +1557,65 @@ mod tests {
 
         // 'n' backs out to Attach without killing.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::NONE),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
 
         // Re-open Kill on split row 2.1: confirm default Block with 'y'.
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('y'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Char('y'), KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Block("block:2".to_owned()),
                 },
-            }))
+            })]
         );
 
         // 'w' selects Window, 's' selects Session, 'b' selects Block.
-        let mut state = PickerState::new(targets, sessions, servers);
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('w'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Char('w'), KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Window("window:2".to_owned()),
                 },
-            }))
+            })]
         );
 
         assert_eq!(
-            state.handle_key(KeyCode::Char('s'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
                 },
-            }))
+            })]
         );
     }
 
@@ -1767,58 +1628,70 @@ mod tests {
             session_id: "session:1".to_owned(),
             label: "empty-work".to_owned(),
         }];
-        let mut state = PickerState::new(Vec::new(), sessions, servers);
+        let mut state = App::new(Vec::new(), sessions, servers);
 
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
-        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "fresh");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Rename {
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Rename {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
                 },
                 label: "fresh".to_owned(),
-            }))
+            })]
         );
 
         // Two Escapes: out of the name box, then out of the scope list.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
-        assert!(matches!(state.mode, Mode::Attach));
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
+        assert!(matches!(state.mode, Mode::Attach));
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
                 },
-            }))
+            })]
         );
     }
 
     #[test]
     fn refresh_preserves_query_selection_and_clears_feedback_on_next_key() {
         let (targets, sessions, servers) = split_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers);
+        let mut state = App::new(targets.clone(), sessions.clone(), servers);
         type_text(&mut state, "dev");
         assert_eq!(state.match_count(), 2);
         // Select second match (block:3).
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
 
         // Simulate renaming block:3 and refreshing (overwriting any prior banner).
         state.set_feedback(Feedback {
@@ -1845,10 +1718,8 @@ mod tests {
         );
         // Previously selected block:3 stays selected after refresh.
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(2)
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(2))]
         );
         // Feedback cleared after keypress.
         assert!(state.feedback.is_none());
@@ -1857,57 +1728,60 @@ mod tests {
     #[test]
     fn ctrl_k_s_cycles_through_all_sessions_including_empty_ones() {
         let (targets, sessions, servers) = split_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         // Highlight split row 2.1 (Block selected by default in Kill mode).
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
 
         // First 's' jumps to the active session ("work").
         assert_eq!(
-            state.handle_key(KeyCode::Char('s'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE),
+            vec![]
         );
         // Second 's' advances to the empty session ("idle").
         assert_eq!(
-            state.handle_key(KeyCode::Char('s'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:empty".to_owned(),
                     scope: ManageScope::Session,
                 },
-            }))
+            })]
         );
 
         // 'S' wraps back around to the first session ("work").
         assert_eq!(
-            state.handle_key(KeyCode::Char('S'), KeyModifiers::SHIFT),
-            None
+            send_key(&mut state, KeyCode::Char('S'), KeyModifiers::SHIFT),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Kill {
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Manage(ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
                 },
-            }))
+            })]
         );
     }
 
     #[test]
     fn reset_after_attach_clears_query_and_focuses_detached_or_newly_created_block() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         // User filtered before attaching.
         type_text(&mut state, "api");
@@ -1958,10 +1832,8 @@ mod tests {
         let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(!screen.contains("Refreshing…"));
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(0)
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(0))]
         );
 
         // Detaching from a brand-new session that was not yet in the pre-attach list
@@ -1991,17 +1863,15 @@ mod tests {
         ));
         state.apply_discovery(new_targets, new_sessions, servers, None);
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(2)
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(2))]
         );
     }
 
     #[test]
     fn user_navigation_during_refresh_overrides_pending_detach_focus() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         state.reset_after_attach(
             Some(FocusTarget {
@@ -2012,36 +1882,52 @@ mod tests {
             None,
         );
         // User moves up to [local] work before refresh completes.
-        assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Up, KeyModifiers::NONE),
+            vec![]
+        );
 
         state.apply_discovery(targets, sessions, servers, None);
         // Selection stays on [local] work (index 0) instead of snapping back to [office] api.
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(0)
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(0))]
         );
     }
 
     #[test]
     fn arrows_switch_tabs_and_wrap_at_both_ends() {
         let (targets, sessions, servers) = agents_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(state.view, AttachView::All);
 
-        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Right, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::Agents);
-        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Right, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::All);
-        assert_eq!(state.handle_key(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Left, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::Agents);
-        assert_eq!(state.handle_key(KeyCode::Left, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Left, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::All);
 
         // Arrow keys move tabs, not the text cursor, so a query survives.
         type_text(&mut state, "api");
-        assert_eq!(state.handle_key(KeyCode::Right, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Right, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.attach_input.text(), "api");
         assert_eq!(state.attach_input.cursor, 3);
     }
@@ -2049,12 +1935,12 @@ mod tests {
     #[test]
     fn ctrl_g_filters_to_agents_sorted_by_status_priority_and_preserves_ctrl_a() {
         let (targets, sessions, servers) = agents_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         assert_eq!(state.match_count(), 8);
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.view, AttachView::Agents);
 
@@ -2069,8 +1955,8 @@ mod tests {
         // Ctrl-A still moves cursor to start of query instead of toggling Agents.
         type_text(&mut state, "claude");
         assert_eq!(
-            state.handle_key(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('a'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.view, AttachView::Agents);
         assert_eq!(state.attach_input.cursor, 0);
@@ -2082,58 +1968,62 @@ mod tests {
     #[test]
     fn toggling_between_all_and_agents_preserves_highlighted_agent_and_esc_backs_out() {
         let (targets, sessions, servers) = agents_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         // Toggle into Agents: blocked agent (index 6) is selected.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         // Move down to error agent (index 5).
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Esc from Agents returns to All view and keeps index 5 selected.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::All);
         assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Ctrl-G from All while highlighting an agent keeps it selected in Agents.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.view, AttachView::Agents);
         assert_eq!(state.match_targets[state.attach_selected], 5);
 
         // Ctrl-G back to All, then Esc from All cancels the picker.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.view, AttachView::All);
         assert_eq!(
-            state.handle_key(KeyCode::Esc, KeyModifiers::NONE),
-            Some(Outcome::Cancel)
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![Effect::Quit]
         );
     }
 
     #[test]
     fn attach_and_detach_from_agents_view_returns_to_agents_view_and_refocuses() {
         let (targets, sessions, servers) = agents_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
 
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         // Filter and attach to the blocked agent (index 6).
         type_text(&mut state, "blocked");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Attach(
-                AttachSelection::Existing(6)
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Attach(AttachSelection::Existing(6))]
         );
 
         // Detach returns to Agents view, clears query, and highlights block:blk.
@@ -2164,25 +2054,28 @@ mod tests {
     #[test]
     fn agents_view_handles_no_active_agents_and_manage_roundtrips() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         // Switch to Agents when no targets are agents.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.view, AttachView::Agents);
         assert!(state.match_targets.is_empty());
         // Enter, Ctrl-R, Ctrl-K are no-ops when no agent row is available.
-        assert_eq!(state.handle_key(KeyCode::Enter, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
 
@@ -2192,16 +2085,19 @@ mod tests {
 
         // Manage (rename) from Agents view returns to Agents view after Esc and refresh.
         let (targets, sessions, servers) = agents_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers);
+        let mut state = App::new(targets.clone(), sessions.clone(), servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(state.view, AttachView::Agents);
         assert!(matches!(state.mode, Mode::Attach));
 
@@ -2219,28 +2115,31 @@ mod tests {
     #[test]
     fn ctrl_f_opens_forwards_mode_from_attach() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         assert_eq!(
-            state.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            Some(Outcome::Selected(Selection::OpenForwards {
+            send_key(&mut state, KeyCode::Char('f'), KeyModifiers::CONTROL),
+            vec![Effect::OpenForwards(ForwardsTarget {
                 server_index: 0,
                 session_id: "session:1".to_owned(),
                 session_label: "work".to_owned(),
                 block_id: Some("block:1".to_owned()),
-            }))
+            })]
         );
 
         // Moving to the second target emits its server/session/block.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            Some(Outcome::Selected(Selection::OpenForwards {
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('f'), KeyModifiers::CONTROL),
+            vec![Effect::OpenForwards(ForwardsTarget {
                 server_index: 1,
                 session_id: "session:2".to_owned(),
                 session_label: "api".to_owned(),
                 block_id: Some("block:2".to_owned()),
-            }))
+            })]
         );
     }
 
@@ -2250,7 +2149,7 @@ mod tests {
         use crate::session::ListeningPort;
 
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         let mut view = ForwardsView::new(
             0,
@@ -2285,112 +2184,102 @@ mod tests {
 
         // Row 0 is the active dial forward: 'o' emits OpenForward, 'd' and Ctrl-K emit CloseForward.
         assert_eq!(
-            state.handle_key(KeyCode::Char('o'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::OpenForward {
-                    listen_addr: "127.0.0.1:8080".to_owned(),
-                }
-            )))
+            send_key(&mut state, KeyCode::Char('o'), KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::OpenForward {
+                listen_addr: "127.0.0.1:8080".to_owned(),
+            })]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('d'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::CloseForward {
-                    session_id: "session:1".to_owned(),
-                    block_id: "block:fwd1".to_owned(),
-                }
-            )))
+            send_key(&mut state, KeyCode::Char('d'), KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::CloseForward {
+                session_id: "session:1".to_owned(),
+                block_id: "block:fwd1".to_owned(),
+            })]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::CloseForward {
-                    session_id: "session:1".to_owned(),
-                    block_id: "block:fwd1".to_owned(),
-                }
-            )))
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![Effect::Forward(ForwardsAction::CloseForward {
+                session_id: "session:1".to_owned(),
+                block_id: "block:fwd1".to_owned(),
+            })]
         );
 
         // Move down to row 1 (detected listening port): Enter forwards, 'o' forwards & opens browser.
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::ForwardPort {
-                    port: port.clone(),
-                    open_browser: false,
-                }
-            )))
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('o'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::ForwardPort {
-                    port,
-                    open_browser: true,
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::ForwardPort {
+                port: port.clone(),
+                open_browser: false,
+            })]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('o'), KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::ForwardPort {
+                port,
+                open_browser: true,
+            })]
         );
 
         // 'a' toggles ssh-agent, 'r' refreshes.
         assert_eq!(
-            state.handle_key(KeyCode::Char('a'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::ToggleSshAgent
-            )))
+            send_key(&mut state, KeyCode::Char('a'), KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::ToggleSshAgent)]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::Refresh
-            )))
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::Refresh)]
         );
 
         // 'n' opens custom input; Esc cancels it without leaving Mode::Forwards.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::NONE),
+            vec![]
         );
         type_text(&mut state, "9000:localhost:4000");
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert!(matches!(state.mode, Mode::Forwards(_)));
 
         // Ctrl-N also opens custom input; typing + Enter emits StartCustom.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "8080:localhost:3000");
         assert_eq!(
-            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Outcome::Selected(Selection::Forwards(
-                ForwardsAction::StartCustom {
-                    raw_spec: "8080:localhost:3000".to_owned(),
-                }
-            )))
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![Effect::Forward(ForwardsAction::StartCustom {
+                raw_spec: "8080:localhost:3000".to_owned(),
+            })]
         );
 
         // Ctrl-C still cancels the picker immediately.
         assert_eq!(
-            state.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            Some(Outcome::Cancel)
+            send_key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            vec![Effect::Quit]
         );
 
         // Detach key (Ctrl-\) inside custom input cancels input without leaving Mode::Forwards.
         assert_eq!(
-            state.handle_key(KeyCode::Char('n'), KeyModifiers::NONE),
-            None
+            send_key(&mut state, KeyCode::Char('n'), KeyModifiers::NONE),
+            vec![]
         );
         assert_eq!(
-            state.handle_key(KeyCode::Char('\\'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('\\'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Forwards(_)));
 
         // Detach key (Ctrl-\) in Mode::Forwards returns to Mode::Attach instead of quitting.
         assert_eq!(
-            state.handle_key(KeyCode::Char('\\'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('\\'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
     }

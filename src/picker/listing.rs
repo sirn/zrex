@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use fuzzy_matcher::FuzzyMatcher;
 use ratatui::layout::{Constraint, Layout, Rect};
 
+use super::app::{App, AttachView, ManageChoice, Mode};
 use super::forwards::ForwardsView;
-use super::state::{AttachView, ManageChoice, Mode, PickerState};
 use super::tree::{
     ManageTreeLine, SessionTreeLine, TreeLine, build_manage_tree_lines, build_session_tree_lines,
     build_tree_lines,
@@ -56,7 +56,7 @@ pub(super) enum ForwardsLine {
 }
 
 impl Listing {
-    pub(super) fn of(app: &PickerState, area: Rect) -> Option<Self> {
+    pub(super) fn of(app: &App, area: Rect) -> Option<Self> {
         let layout = layout(area, app.has_status())?;
         let matches = ranked_matches(app);
         // Forwards are host-level facts: they only make sense next to the windows
@@ -122,11 +122,11 @@ impl Listing {
 /// The tree layout is grouping by definition, so it keeps the headings; the flat
 /// layout drops them because every row carries its own server and session prefix
 /// instead. A query flattens the tree, since its matches are ranked by score.
-pub(super) fn is_nested(app: &PickerState) -> bool {
+pub(super) fn is_nested(app: &App) -> bool {
     app.layout == PickerLayout::Tree && app.attach_input.text().is_empty()
 }
 
-pub(super) fn ranked_matches(app: &PickerState) -> Vec<(usize, Vec<usize>)> {
+pub(super) fn ranked_matches(app: &App) -> Vec<(usize, Vec<usize>)> {
     let pattern = app.attach_input.text();
     let agents_only = app.view == AttachView::Agents;
     let mut ranked: Vec<_> = app
@@ -183,7 +183,7 @@ pub(super) fn ranked_matches(app: &PickerState) -> Vec<(usize, Vec<usize>)> {
         .collect()
 }
 
-fn dialog_listing(app: &PickerState, body: Rect) -> Option<DialogListing> {
+fn dialog_listing(app: &App, body: Rect) -> Option<DialogListing> {
     let mut choices = Vec::new();
     // `anchor` is a heading row that scrolling must not leave above the list.
     let (first, rows, selected, anchor, has_input) = match &app.mode {
@@ -252,7 +252,7 @@ fn dialog_listing(app: &PickerState, body: Rect) -> Option<DialogListing> {
 /// The view draws these rebuilt choices, while Enter acts on the copy that
 /// `Mode` took when the dialog opened. That is safe only because discovery is
 /// deferred while a dialog is open, until Task 8 removes the copy.
-fn manage_choices(app: &PickerState, for_kill: bool) -> Vec<ManageChoice> {
+fn manage_choices(app: &App, for_kill: bool) -> Vec<ManageChoice> {
     app.build_manage_choices(for_kill)
         .map(|(choices, _)| choices)
         .unwrap_or_default()
@@ -434,11 +434,11 @@ mod tests {
 
     use super::layout;
     use crate::config::PickerLayout;
+    use crate::picker::app::{
+        App, Feedback, Mode, sample_fixture, send_key, split_fixture, type_text,
+    };
     use crate::picker::forwards::ForwardsView;
     use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
-    use crate::picker::state::{
-        Feedback, Mode, PickerState, sample_fixture, split_fixture, type_text,
-    };
     use crate::picker::tree::TreeLine;
     use crate::picker::view::{render_rows, row_selected};
     use crate::session::ListeningPort;
@@ -455,22 +455,22 @@ mod tests {
             .collect()
     }
 
-    fn long_list(targets: Vec<Target>) -> PickerState {
+    fn long_list(targets: Vec<Target>) -> App {
         let (_, sessions, servers) = sample_fixture();
-        PickerState::new(targets, sessions, servers)
+        App::new(targets, sessions, servers)
     }
 
-    fn press(app: &mut PickerState, code: KeyCode, modifiers: KeyModifiers) {
-        assert_eq!(app.handle_key(code, modifiers), None);
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        assert_eq!(send_key(app, code, modifiers), vec![]);
     }
 
-    fn origin(app: &mut PickerState, area: Rect) -> usize {
+    fn origin(app: &mut App, area: Rect) -> usize {
         app.prepare(area).expect("listing").first
     }
 
     /// Scrolls partway down a long list, refreshes it to `targets`, and returns
     /// the origin of the next frame.
-    fn origin_after_refresh(app: &mut PickerState, targets: Vec<Target>) -> usize {
+    fn origin_after_refresh(app: &mut App, targets: Vec<Target>) -> usize {
         origin(app, SEVEN_ROWS);
         for _ in 0..12 {
             press(app, KeyCode::Down, KeyModifiers::NONE);
@@ -482,14 +482,14 @@ mod tests {
     }
 
     /// The same keys that open the kill dialog over a split window.
-    fn open_kill_dialog(app: &mut PickerState) {
+    fn open_kill_dialog(app: &mut App) {
         press(app, KeyCode::Down, KeyModifiers::NONE);
         press(app, KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert!(matches!(app.mode, Mode::Kill { .. }));
     }
 
     /// A loaded forwards view with more listening ports than a short frame holds.
-    fn open_forwards_view(app: &mut PickerState) {
+    fn open_forwards_view(app: &mut App) {
         let mut view = ForwardsView::new(
             0,
             "local".to_owned(),
@@ -510,12 +510,12 @@ mod tests {
         app.mode = Mode::Forwards(Box::new(view));
     }
 
-    fn dialog_origin(app: &mut PickerState, area: Rect) -> usize {
+    fn dialog_origin(app: &mut App, area: Rect) -> usize {
         let listing = app.prepare(area).expect("listing");
         listing.dialog.expect("dialog listing").first
     }
 
-    fn forwards_origin(app: &mut PickerState, area: Rect) -> usize {
+    fn forwards_origin(app: &mut App, area: Rect) -> usize {
         let listing = app.prepare(area).expect("listing");
         listing.forwards.expect("forwards listing").first
     }
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn dialog_and_forwards_stay_in_range_after_resize() {
         let (targets, sessions, servers) = split_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         open_kill_dialog(&mut app);
         for (width, height) in [(100, 30), (24, 8), (23, 8), (8, 2)] {
             let listing = app
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn the_dialog_origin_is_sticky_and_clamped_to_its_list() {
         let servers = (0..20).map(|index| format!("host{index:02}")).collect();
-        let mut app = PickerState::new(Vec::new(), Vec::new(), servers);
+        let mut app = App::new(Vec::new(), Vec::new(), servers);
         press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
         // Five servers fit between the borders, above the name box and hints.
         assert_eq!(dialog_origin(&mut app, SEVEN_ROWS), 0);
@@ -559,7 +559,7 @@ mod tests {
 
     /// Six sessions on each of two hosts and no windows, so a dialog's list is a
     /// heading, six rows, a second heading (row 7), and six more rows.
-    fn two_host_sessions() -> PickerState {
+    fn two_host_sessions() -> App {
         let servers = vec!["local".to_owned(), "office".to_owned()];
         let sessions = (0..12)
             .map(|index| SessionChoice {
@@ -569,7 +569,7 @@ mod tests {
                 label: format!("job{index:02}"),
             })
             .collect();
-        PickerState::new(Vec::new(), sessions, servers)
+        App::new(Vec::new(), sessions, servers)
     }
 
     #[test]
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn the_forwards_origin_is_sticky_and_clamped_to_its_list() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         open_forwards_view(&mut app);
         assert_eq!(forwards_origin(&mut app, SEVEN_ROWS), 0);
         for _ in 0..12 {
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn rows_follow_the_query_and_the_layout() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         let area = Rect::new(0, 0, 100, 30);
         app.set_layout(PickerLayout::Tree);
         let tree = app.prepare(area).expect("listing");
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn the_origin_is_clamped_so_the_selected_row_stays_visible() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         app.set_layout(PickerLayout::Tree);
         // The last of the two windows is selected, below the two rows that fit.
         app.attach_selected = 1;
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn the_origin_is_kept_while_the_list_has_no_room_to_draw() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         app.attach_first = 1;
         // Eight rows with a status line leave the list border and nothing inside.
         app.set_feedback(Feedback {
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn every_source_of_status_text_reserves_a_row() {
-        let sources: [fn(&mut PickerState); 6] = [
+        let sources: [fn(&mut App); 6] = [
             |app| app.set_busy("Starting forward…"),
             |app| {
                 app.set_feedback(Feedback {
@@ -755,16 +755,16 @@ mod tests {
             |app| app.loading.push("office".to_owned()),
             |app| app.refreshing = true,
         ];
-        let has_row = |app: &mut PickerState| {
+        let has_row = |app: &mut App| {
             let listing = app.prepare(SEVEN_ROWS).expect("listing");
             listing.layout.status.is_some()
         };
         let (targets, sessions, servers) = sample_fixture();
-        let mut app = PickerState::new(targets, sessions, servers);
+        let mut app = App::new(targets, sessions, servers);
         assert!(!has_row(&mut app));
         for (index, set) in sources.iter().enumerate() {
             let (targets, sessions, servers) = sample_fixture();
-            let mut app = PickerState::new(targets, sessions, servers);
+            let mut app = App::new(targets, sessions, servers);
             set(&mut app);
             assert!(has_row(&mut app), "source {index} reserved no status row");
         }

@@ -9,7 +9,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use super::PickerDiscoveryStream;
-use super::state::{PickerState, StepEvent};
+use super::app::{App, Msg, StepEvent};
 use super::theme::Theme;
 use super::view;
 
@@ -52,7 +52,7 @@ impl Screen {
         })
     }
 
-    pub(super) fn draw(&mut self, state: &mut PickerState) -> io::Result<()> {
+    pub(super) fn draw(&mut self, state: &mut App) -> io::Result<()> {
         let theme = self.theme;
         self.terminal.draw(|frame| {
             if let Some(listing) = state.prepare(frame.area()) {
@@ -64,7 +64,7 @@ impl Screen {
 
     pub(super) async fn step(
         &mut self,
-        state: &mut PickerState,
+        state: &mut App,
         has_pending_updates: bool,
         refresh_at: Option<std::time::Instant>,
     ) -> io::Result<StepEvent> {
@@ -118,7 +118,7 @@ impl Screen {
 
     pub(super) async fn step_until(
         &mut self,
-        state: &mut PickerState,
+        state: &mut App,
         stream: &mut PickerDiscoveryStream<'_>,
         has_pending_updates: bool,
     ) -> io::Result<StepEvent> {
@@ -176,14 +176,16 @@ impl Drop for Screen {
     }
 }
 
-fn handle_event(state: &mut PickerState, ev: Event) -> (bool, Option<StepEvent>) {
+fn handle_event(state: &mut App, ev: Event) -> (bool, Option<StepEvent>) {
     match ev {
         Event::Resize(_, _) => (true, None),
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            let step = state
-                .handle_key(key.code, key.modifiers)
-                .map(StepEvent::from);
-            (true, step)
+            let mut effects = Vec::new();
+            let dirty = state.update(Msg::Key(key), &mut effects);
+            (
+                dirty,
+                (!effects.is_empty()).then_some(StepEvent::Effects(effects)),
+            )
         }
         _ => (false, None),
     }

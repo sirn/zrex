@@ -4,8 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use super::super::app::{App, AttachView};
 use super::super::listing::{Listing, is_nested};
-use super::super::state::{AttachView, PickerState};
 use super::super::style::{
     StyleRole, StyledSpan, styled_forward_row, styled_server_row, styled_tree_session_row,
 };
@@ -13,13 +13,7 @@ use super::super::theme::Theme;
 use super::super::tree::TreeLine;
 use super::rows;
 
-pub(super) fn render(
-    f: &mut Frame,
-    area: Rect,
-    app: &PickerState,
-    listing: &Listing,
-    theme: &Theme,
-) {
+pub(super) fn render(f: &mut Frame, area: Rect, app: &App, listing: &Listing, theme: &Theme) {
     let block = Block::bordered()
         .border_style(theme.border(true))
         .title(Line::from(Span::styled(
@@ -38,13 +32,7 @@ pub(super) fn render(
 }
 
 /// Borderless fallback for terminals too small for the framed layout.
-pub(super) fn render_bare(
-    f: &mut Frame,
-    area: Rect,
-    app: &PickerState,
-    listing: &Listing,
-    theme: &Theme,
-) {
+pub(super) fn render_bare(f: &mut Frame, area: Rect, app: &App, listing: &Listing, theme: &Theme) {
     if area.height == 0 || area.width < 6 {
         return;
     }
@@ -55,7 +43,7 @@ pub(super) fn render_bare(
 }
 
 fn build(
-    app: &PickerState,
+    app: &App,
     listing: &Listing,
     columns: usize,
     visible: usize,
@@ -150,7 +138,7 @@ fn tab_title(view: AttachView) -> String {
     title
 }
 
-fn empty_message(state: &PickerState) -> String {
+fn empty_message(state: &App) -> String {
     if state.servers.is_empty() {
         if state.loading.is_empty() {
             "No reachable servers — press Esc to quit".to_owned()

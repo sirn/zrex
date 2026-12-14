@@ -9,11 +9,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use super::app::{App, AttachView, Mode, TextInput};
 use super::listing::{FrameLayout, Listing};
-use super::state::{AttachView, Mode, PickerState, TextInput};
 use super::theme::Theme;
 
-pub(super) fn render(f: &mut Frame, state: &PickerState, listing: &Listing, theme: &Theme) {
+pub(super) fn render(f: &mut Frame, state: &App, listing: &Listing, theme: &Theme) {
     let status = status_line(state);
     let FrameLayout {
         framed,
@@ -58,7 +58,7 @@ enum StatusKind {
     Error,
 }
 
-fn status_line(state: &PickerState) -> Option<(String, StatusKind)> {
+fn status_line(state: &App) -> Option<(String, StatusKind)> {
     if let Some(busy) = &state.busy {
         return Some((one_line(busy), StatusKind::Info));
     }
@@ -130,7 +130,7 @@ fn format_loading(servers: &[String], is_refresh: bool) -> String {
     }
 }
 
-fn render_header(f: &mut Frame, area: Rect, state: &PickerState, theme: &Theme) {
+fn render_header(f: &mut Frame, area: Rect, state: &App, theme: &Theme) {
     let tabs = tab_bar(state, theme);
 
     // The forwards badge is the one thing on this row that asks for action, so
@@ -179,7 +179,7 @@ fn render_header(f: &mut Frame, area: Rect, state: &PickerState, theme: &Theme) 
 
 /// Chip per tab: the selected one is filled with the primary color, the rest
 /// sit on grey. No divider, so the row reads as a strip of tabs.
-fn tab_bar(state: &PickerState, theme: &Theme) -> Line<'static> {
+fn tab_bar(state: &App, theme: &Theme) -> Line<'static> {
     let mut spans = Vec::with_capacity(AttachView::ORDER.len() * 2);
     for (index, tab) in AttachView::ORDER.iter().enumerate() {
         if index > 0 {
@@ -204,7 +204,7 @@ fn forwards_badge(count: usize) -> Option<String> {
     })
 }
 
-fn filter_title(state: &PickerState) -> &'static str {
+fn filter_title(state: &App) -> &'static str {
     match &state.mode {
         Mode::Attach => "Filter",
         Mode::NewSession { .. } => "New session",
@@ -215,7 +215,7 @@ fn filter_title(state: &PickerState) -> &'static str {
     }
 }
 
-fn input_context(state: &PickerState) -> (String, Option<&TextInput>) {
+fn input_context(state: &App) -> (String, Option<&TextInput>) {
     match &state.mode {
         Mode::Attach => ("Filter: ".to_owned(), Some(&state.attach_input)),
         // The dialog draws its own input row, so the filter box only labels it.
@@ -239,7 +239,7 @@ fn input_context(state: &PickerState) -> (String, Option<&TextInput>) {
     }
 }
 
-fn render_filter(f: &mut Frame, area: Rect, state: &PickerState, theme: &Theme) {
+fn render_filter(f: &mut Frame, area: Rect, state: &App, theme: &Theme) {
     let block = Block::bordered()
         .border_style(theme.border(true))
         .title(Line::from(vec![
@@ -291,7 +291,7 @@ fn render_status(f: &mut Frame, area: Rect, text: &str, kind: StatusKind, theme:
     );
 }
 
-fn render_footer(f: &mut Frame, area: Rect, state: &PickerState, dialog_open: bool, theme: &Theme) {
+fn render_footer(f: &mut Frame, area: Rect, state: &App, dialog_open: bool, theme: &Theme) {
     let bindings: &[(&str, &str)] = if dialog_open {
         &[("Enter", "confirm"), ("Tab", "next"), ("Esc", "cancel")]
     } else {
@@ -316,11 +316,7 @@ pub(super) struct TestRow {
 }
 
 #[cfg(test)]
-pub(super) fn render_buffer(
-    state: &mut PickerState,
-    width: u16,
-    height: u16,
-) -> ratatui::buffer::Buffer {
+pub(super) fn render_buffer(state: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -337,7 +333,7 @@ pub(super) fn render_buffer(
 }
 
 #[cfg(test)]
-pub(super) fn render_rows(state: &mut PickerState, width: u16, height: u16) -> Vec<TestRow> {
+pub(super) fn render_rows(state: &mut App, width: u16, height: u16) -> Vec<TestRow> {
     use ratatui::style::Color;
 
     let buffer = render_buffer(state, width, height);
@@ -369,7 +365,7 @@ pub(super) fn row_selected(rows: &[TestRow], needle: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(super) fn render_text(state: &mut PickerState, width: u16, height: u16) -> Vec<String> {
+pub(super) fn render_text(state: &mut App, width: u16, height: u16) -> Vec<String> {
     row_texts(&render_rows(state, width, height))
 }
 
@@ -399,9 +395,9 @@ const ATTACH_BINDINGS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::super::state::sample_fixture;
+    use super::super::app::sample_fixture;
     use super::{render_buffer, render_text};
-    use crate::picker::state::{Feedback, PickerState};
+    use crate::picker::app::{App, Feedback};
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
 
@@ -426,7 +422,7 @@ mod tests {
     #[test]
     fn styles_tabs_selection_and_header_labels() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.active_forwards_count = 2;
         let buffer = render_buffer(&mut state, 80, 12);
 
@@ -455,7 +451,7 @@ mod tests {
     #[test]
     fn busy_text_reaches_the_status_line() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.set_feedback(Feedback {
             text: "Closed forward".to_owned(),
             is_error: false,
@@ -474,7 +470,7 @@ mod tests {
     #[test]
     fn renders_the_frame() {
         let (targets, sessions, servers) = sample_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         let text = render_text(&mut state, 80, 16);
         assert!(text.iter().any(|line| line.contains("Filter:")));
         assert!(text[0].contains("windows"));

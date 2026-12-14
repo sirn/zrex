@@ -1,9 +1,9 @@
 use anyhow::{Result, anyhow};
 use tokio::time::{Duration, Instant, timeout_at};
 
+use super::app::{App, Feedback};
 use super::model::ManageTarget;
 use super::screen::Screen;
-use super::state::{Feedback, PickerState};
 use super::{DiscoveryOutcome, ServerDiscovery, discover_with_control, format_prefixed_error};
 use crate::config::{DISCOVERY_TIME, Server};
 use crate::rex::{control::Control, proto::ApiError};
@@ -12,9 +12,9 @@ use crate::text::clean_one_line;
 
 pub(super) async fn run_manage_op(
     screen: &mut Screen,
-    state: &mut PickerState,
+    state: &mut App,
     outcome: &mut DiscoveryOutcome,
-    op: ManageOp<'_>,
+    op: ManageOp,
 ) -> Result<()> {
     let busy = op.busy_message();
     let ok_msg = op.ok_message();
@@ -36,18 +36,14 @@ pub(super) async fn run_manage_op(
     Ok(())
 }
 
-pub(super) enum ManageOp<'a> {
-    Rename {
-        target: &'a ManageTarget,
-        label: &'a str,
-    },
-    Kill {
-        target: &'a ManageTarget,
-    },
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ManageOp {
+    Rename { target: ManageTarget, label: String },
+    Kill { target: ManageTarget },
 }
 
-impl<'a> ManageOp<'a> {
-    fn target(&self) -> &'a ManageTarget {
+impl ManageOp {
+    fn target(&self) -> &ManageTarget {
         match self {
             Self::Rename { target, .. } | Self::Kill { target } => target,
         }
@@ -98,7 +94,7 @@ fn should_refresh(result: &Result<()>) -> bool {
 
 async fn apply_manage(
     server: &Server,
-    op: ManageOp<'_>,
+    op: ManageOp,
     op_deadline: Instant,
     refresh_timeout: Duration,
 ) -> ManageOutcome {
@@ -120,7 +116,7 @@ async fn apply_manage(
 
     let result = timeout_at(op_deadline, async {
         session::attach(&mut ctrl, &op.target().session_id).await?;
-        match op {
+        match &op {
             ManageOp::Rename { target, label } => target.rename(&mut ctrl, label).await,
             ManageOp::Kill { target } => target.kill(&mut ctrl).await,
         }
@@ -388,12 +384,12 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Rename {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
                 },
-                label: "core",
+                label: "core".to_owned(),
             },
             Instant::now() + DISCOVERY_TIME,
             DISCOVERY_TIME,
@@ -421,12 +417,12 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Rename {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Window("window:1".to_owned()),
                 },
-                label: "api",
+                label: "api".to_owned(),
             },
             Instant::now() + DISCOVERY_TIME,
             DISCOVERY_TIME,
@@ -446,12 +442,12 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Rename {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Block("block:1".to_owned()),
                 },
-                label: "tests",
+                label: "tests".to_owned(),
             },
             Instant::now() + DISCOVERY_TIME,
             DISCOVERY_TIME,
@@ -472,7 +468,7 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Kill {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Block("block:2".to_owned()),
@@ -504,7 +500,7 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Kill {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Window("window:1".to_owned()),
@@ -543,7 +539,7 @@ mod tests {
         let applied = apply_manage(
             &outcome.servers[0],
             ManageOp::Kill {
-                target: &ManageTarget {
+                target: ManageTarget {
                     server_index: 0,
                     session_id: "session:1".to_owned(),
                     scope: ManageScope::Session,
@@ -658,7 +654,9 @@ mod tests {
 
         let applied_404 = apply_manage(
             &server,
-            ManageOp::Kill { target: &target },
+            ManageOp::Kill {
+                target: target.clone(),
+            },
             Instant::now() + DISCOVERY_TIME,
             DISCOVERY_TIME,
         )
@@ -669,7 +667,9 @@ mod tests {
         status_to_return.store(500, Ordering::Relaxed);
         let applied_500 = apply_manage(
             &server,
-            ManageOp::Kill { target: &target },
+            ManageOp::Kill {
+                target: target.clone(),
+            },
             Instant::now() + DISCOVERY_TIME,
             DISCOVERY_TIME,
         )

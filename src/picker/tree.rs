@@ -1,5 +1,5 @@
+use super::app::ManageChoice;
 use super::model::{ManageScope, SessionChoice, Target};
-use super::state::ManageChoice;
 use crate::forward::tunnel::ForwardEntry;
 
 pub(super) enum TreeLine {
@@ -194,8 +194,8 @@ mod tests {
 
     use crate::config::PickerLayout;
     use crate::forward::tunnel::{ForwardEntry, ForwardState};
+    use crate::picker::app::{App, send_key, split_fixture, type_text};
     use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
-    use crate::picker::state::{PickerState, split_fixture, type_text};
     use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
     use crate::session::TunnelFlavor;
 
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn forwards_are_listed_under_their_host_in_both_layouts() {
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.set_forwards(vec![
             (
                 0,
@@ -294,15 +294,15 @@ mod tests {
         // The agents tab is about agents, and a query is about windows, so both
         // drop the forward rows.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         let agents = render_text(&mut state, 100, 30).join("\n");
         assert!(!agents.contains("-L :8080"));
         assert!(!agents.contains("-R localhost:5660"));
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         type_text(&mut state, "cargo");
         let filtered = render_text(&mut state, 100, 30).join("\n");
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn forgetting_a_forward_drops_its_row_in_both_layouts() {
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.set_forwards(vec![
             (
                 0,
@@ -344,7 +344,7 @@ mod tests {
         use crate::picker::view::render_buffer;
 
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.set_forwards(vec![(
             0,
             forward_entry(":8080", "localhost:8080", TunnelFlavor::Dial),
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn tree_layout_toggles_with_ctrl_v_and_renders_right_aligned_status_in_all_and_agents() {
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
 
         // Default layout is compact (flat rows).
         assert_eq!(state.layout, PickerLayout::Compact);
@@ -383,8 +383,8 @@ mod tests {
 
         // Ctrl-V switches to tree layout.
         assert_eq!(
-            state.handle_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL),
+            vec![]
         );
         assert_eq!(state.layout, PickerLayout::Tree);
 
@@ -435,8 +435,8 @@ mod tests {
 
         // Clearing the query returns to tree view.
         assert_eq!(
-            state.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL),
+            vec![]
         );
         let unfiltered = render_text(&mut state, 100, 16).join("\n");
         assert!(unfiltered.contains("├─ work"));
@@ -444,8 +444,8 @@ mod tests {
         // Agents view (Ctrl-G) uses the same tree layout with right-aligned status,
         // excluding non-agent targets and ordering highest-priority first.
         assert_eq!(
-            state.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL),
+            vec![]
         );
         let rows = render_rows(&mut state, 100, 16);
         let agents = row_texts(&rows).join("\n");
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn tree_view_scrolls_headers_into_view_and_handles_narrow_terminals() {
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets.clone(), sessions.clone(), servers.clone());
+        let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
         state.set_layout(PickerLayout::Tree);
 
         // Header, filter box, and footer leave 5 list rows in a 12-row frame.
@@ -476,7 +476,10 @@ mod tests {
 
         // Move down to the last target ([office] api / 1 cargo).
         for _ in 0..3 {
-            assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
+            assert_eq!(
+                send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+                vec![]
+            );
         }
         let rows = render_rows(&mut state, 80, 12);
         let screen = row_texts(&rows).join("\n");
@@ -493,7 +496,10 @@ mod tests {
 
         // Move back up to target 0: [local] and work headers scroll back into view.
         for _ in 0..3 {
-            assert_eq!(state.handle_key(KeyCode::Up, KeyModifiers::NONE), None);
+            assert_eq!(
+                send_key(&mut state, KeyCode::Up, KeyModifiers::NONE),
+                vec![]
+            );
         }
         let rows = render_rows(&mut state, 80, 12);
         let screen = row_texts(&rows).join("\n");
@@ -512,10 +518,10 @@ mod tests {
     fn new_window_rename_and_kill_modes_render_grouped_tree_with_right_aligned_details() {
         // 1. NewWindow (Ctrl-T) defaults to compact, and toggles to host-grouped tree via Ctrl-V.
         let (targets, sessions, servers) = tree_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         assert_eq!(
-            state.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL),
+            vec![]
         );
         let rows = render_rows(&mut state, 140, 16);
         let compact = row_texts(&rows).join("\n");
@@ -526,8 +532,8 @@ mod tests {
         assert!(compact.contains("[local] work / 1 zsh"));
 
         assert_eq!(
-            state.handle_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL),
+            vec![]
         );
         let rows = render_rows(&mut state, 140, 16);
         let plain = row_texts(&rows).join("\n");
@@ -542,12 +548,15 @@ mod tests {
 
         // 2. Kill (Ctrl-K) nests Session -> Window -> Block under [host] with right-aligned details.
         let (targets, sessions, servers) = split_fixture();
-        let mut state = PickerState::new(targets, sessions, servers);
+        let mut state = App::new(targets, sessions, servers);
         state.set_layout(PickerLayout::Tree);
-        assert_eq!(state.handle_key(KeyCode::Down, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
         );
         let rows = render_rows(&mut state, 100, 16);
         let plain = row_texts(&rows).join("\n");
@@ -579,10 +588,13 @@ mod tests {
         }
 
         // 3. Rename (Ctrl-R) uses the same nested tree layout.
-        assert_eq!(state.handle_key(KeyCode::Esc, KeyModifiers::NONE), None);
         assert_eq!(
-            state.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            None
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL),
+            vec![]
         );
         let rows = render_rows(&mut state, 100, 16);
         let rename = row_texts(&rows).join("\n");

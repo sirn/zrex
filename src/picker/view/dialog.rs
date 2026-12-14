@@ -5,8 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use super::super::app::{App, ManageChoice, Mode, TextInput};
 use super::super::listing::{DialogListing, FIXED_DIALOG_ROWS, dialog_chrome, dialog_list_height};
-use super::super::state::{ManageChoice, Mode, PickerState, TextInput};
 use super::super::style::{
     styled_scope_row, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
 };
@@ -19,7 +19,7 @@ use super::rows;
 pub(super) fn render(
     f: &mut Frame,
     area: Rect,
-    state: &PickerState,
+    state: &App,
     listing: &DialogListing,
     theme: &Theme,
 ) {
@@ -175,7 +175,7 @@ fn manage_tag(choice: &ManageChoice) -> String {
     format!(
         "{:<width$}",
         choice.target.scope.label(),
-        width = super::super::state::SCOPE_COLUMN_WIDTH
+        width = super::super::app::SCOPE_COLUMN_WIDTH
     )
 }
 

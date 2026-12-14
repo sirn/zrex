@@ -1,10 +1,10 @@
+mod app;
 mod forwards;
 mod keys;
 mod listing;
 mod manage;
 mod model;
 mod screen;
-mod state;
 mod style;
 mod theme;
 mod tree;
@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
-use crate::app;
+use crate::app as client;
 use crate::config::{self, DISCOVERY_TIME, DetachKey, PickerLayout, Server, ServerConfig};
 use crate::discovery::{
     DiscoveryEvent, DiscoveryStream, LocalDiscovery, NO_SERVER_FOUND, ProbeOutcome, probe_local,
@@ -31,12 +31,15 @@ use crate::rex::{BlockRef, ServerAddress, control::Control, proto::ApiError};
 use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
 
+use app::{
+    App, AttachOutcome, AttachSelection, Effect, Feedback, FocusTarget, ForwardsTarget, Mode,
+    StepEvent,
+};
 use forwards::{ForwardsAction, ForwardsView, fetch_forwards_view, parse_custom_spec};
 use keys::take_queued_quit_key;
-use manage::{ManageOp, run_manage_op};
+use manage::run_manage_op;
 use model::{SessionChoice, Target, label_or_id, status_summary, targets};
 use screen::{RawModeGuard, Screen};
-use state::{AttachSelection, Feedback, FocusTarget, Mode, PickerState, Selection, StepEvent};
 
 type PickerDiscoveryStream<'a> = DiscoveryStream<'a, ServerDiscovery>;
 type ServerDiscoveryEvent = DiscoveryEvent<ServerDiscovery>;
@@ -340,24 +343,6 @@ impl DiscoveryOutcome {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PostAttach {
-    Quit,
-    Return {
-        focus: Option<FocusTarget>,
-        feedback: Option<Feedback>,
-    },
-}
-
-impl PostAttach {
-    fn with_feedback(text: String, is_error: bool) -> Self {
-        Self::Return {
-            focus: None,
-            feedback: Some(Feedback { text, is_error }),
-        }
-    }
-}
-
 fn capitalize_first(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -373,23 +358,23 @@ fn format_prefixed_error(prefix: &str, error: &anyhow::Error) -> String {
 fn classify_attach_result(
     error_prefix: &str,
     server_name: String,
-    result: Result<app::AttachExit>,
-) -> PostAttach {
+    result: Result<client::AttachExit>,
+) -> AttachOutcome {
     match result {
-        Ok(app::AttachExit::Detached {
+        Ok(client::AttachExit::Detached {
             double_detach: true,
             ..
         })
-        | Ok(app::AttachExit::Cancelled { quit: true }) => PostAttach::Quit,
-        Ok(app::AttachExit::Cancelled { quit: false }) => PostAttach::Return {
+        | Ok(client::AttachExit::Cancelled { quit: true }) => AttachOutcome::Quit,
+        Ok(client::AttachExit::Cancelled { quit: false }) => AttachOutcome::Return {
             focus: None,
             feedback: None,
         },
-        Ok(app::AttachExit::Detached {
+        Ok(client::AttachExit::Detached {
             session_id,
             block_id,
             double_detach: false,
-        }) => PostAttach::Return {
+        }) => AttachOutcome::Return {
             focus: Some(FocusTarget {
                 server_name,
                 session_id,
@@ -397,13 +382,15 @@ fn classify_attach_result(
             }),
             feedback: None,
         },
-        Ok(exit @ (app::AttachExit::BlockClosed | app::AttachExit::SessionClosed)) => {
-            PostAttach::with_feedback(
+        Ok(exit @ (client::AttachExit::BlockClosed | client::AttachExit::SessionClosed)) => {
+            AttachOutcome::with_feedback(
                 capitalize_first(exit.closed_message().expect("closed exit has message")),
                 false,
             )
         }
-        Err(error) => PostAttach::with_feedback(format_prefixed_error(error_prefix, &error), true),
+        Err(error) => {
+            AttachOutcome::with_feedback(format_prefixed_error(error_prefix, &error), true)
+        }
     }
 }
 
@@ -411,13 +398,13 @@ async fn execute_attach(
     outcome: &DiscoveryOutcome,
     selection: AttachSelection,
     detach_key: DetachKey,
-) -> (&'static str, String, Result<app::AttachExit>) {
+) -> (&'static str, String, Result<client::AttachExit>) {
     match selection {
         AttachSelection::Existing(index) => {
             let target = &outcome.choices[index];
             let server = &outcome.servers[target.server_index];
             let name = clean_one_line(&server.name);
-            let res = app::attach_existing(
+            let res = client::attach_existing(
                 &server.address,
                 &target.session_id,
                 &target.block_id,
@@ -432,7 +419,8 @@ async fn execute_attach(
         } => {
             let server = &outcome.servers[server_index];
             let name = clean_one_line(&server.name);
-            let res = app::attach_new_session(&server.address, label.as_deref(), detach_key).await;
+            let res =
+                client::attach_new_session(&server.address, label.as_deref(), detach_key).await;
             ("Create session failed", name, res)
         }
         AttachSelection::NewWindow {
@@ -442,7 +430,7 @@ async fn execute_attach(
             let session = &outcome.sessions[session_index];
             let server = &outcome.servers[session.server_index];
             let name = clean_one_line(&server.name);
-            let res = app::attach_new_window(
+            let res = client::attach_new_window(
                 &server.address,
                 &session.session_id,
                 label.as_deref(),
@@ -459,7 +447,7 @@ const FORWARDS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn apply_discovery_event(
     outcome: &mut DiscoveryOutcome,
-    state: &mut PickerState,
+    state: &mut App,
     event: ServerDiscoveryEvent,
     still_loading: bool,
     silent: bool,
@@ -683,7 +671,7 @@ pub async fn run(
     detach_key: DetachKey,
     layout: PickerLayout,
 ) -> Result<()> {
-    app::ensure_terminal()?;
+    client::ensure_terminal()?;
     let loaded = load_servers(server_config).await?;
     let mut forwards = PickerForwards::open();
     let result = tokio::select! {
@@ -706,7 +694,7 @@ async fn run_picker_loop(
     let raw_mode = RawModeGuard::enter()?;
     let mut screen = Screen::enter(&raw_mode)?;
     let mut outcome = DiscoveryOutcome::empty();
-    let mut state = PickerState::new(Vec::new(), Vec::new(), Vec::new());
+    let mut state = App::new(Vec::new(), Vec::new(), Vec::new());
     state.set_detach_key(detach_key);
     state.set_layout(layout);
     if let Some(warning) = forwards.startup_warning.take() {
@@ -761,7 +749,6 @@ async fn run_picker_loop(
         };
 
         match step {
-            StepEvent::Cancel => return Ok(()),
             StepEvent::FlushPending => {}
             StepEvent::AutoRefresh => {
                 next_refresh_at = None;
@@ -825,79 +812,79 @@ async fn run_picker_loop(
                     }
                 }
             }
-            StepEvent::Selected(Selection::Attach(selection)) => {
-                let _ = stream.take();
-                pending_updates.clear();
-                initial_pass = false;
-                silent_refresh = false;
-                next_refresh_at = None;
-                drop(screen);
-                let (error_prefix, server_name, result) =
-                    execute_attach(&outcome, selection, detach_key).await;
-                match classify_attach_result(error_prefix, server_name, result) {
-                    PostAttach::Quit => return Ok(()),
-                    PostAttach::Return { focus, feedback } => {
-                        if take_queued_quit_key(detach_key)? {
-                            return Ok(());
+            // The effects come from `App::update` and run here until a runtime
+            // takes over the loop.
+            StepEvent::Effects(effects) => {
+                for effect in effects {
+                    match effect {
+                        Effect::Quit => return Ok(()),
+                        Effect::Attach(selection) => {
+                            let _ = stream.take();
+                            pending_updates.clear();
+                            initial_pass = false;
+                            silent_refresh = false;
+                            next_refresh_at = None;
+                            drop(screen);
+                            let (error_prefix, server_name, result) =
+                                execute_attach(&outcome, selection, detach_key).await;
+                            match classify_attach_result(error_prefix, server_name, result) {
+                                AttachOutcome::Quit => return Ok(()),
+                                AttachOutcome::Return { focus, feedback } => {
+                                    if take_queued_quit_key(detach_key)? {
+                                        return Ok(());
+                                    }
+                                    screen = Screen::enter(&raw_mode)?;
+                                    outcome.warnings.clear();
+                                    let next_stream = start_discovery(loaded);
+                                    state.reset_after_attach(focus, feedback);
+                                    state.set_loading(next_stream.pending_names(), true);
+                                    stream = (!next_stream.is_empty()).then_some(next_stream);
+                                }
+                            }
                         }
-                        screen = Screen::enter(&raw_mode)?;
-                        outcome.warnings.clear();
-                        let next_stream = start_discovery(loaded);
-                        state.reset_after_attach(focus, feedback);
-                        state.set_loading(next_stream.pending_names(), true);
-                        stream = (!next_stream.is_empty()).then_some(next_stream);
+                        Effect::Manage(op) => {
+                            initial_pass = false;
+                            next_refresh_at = None;
+                            run_manage_op(&mut screen, &mut state, &mut outcome, op).await?;
+                        }
+                        Effect::OpenForwards(ForwardsTarget {
+                            server_index,
+                            session_id,
+                            session_label,
+                            block_id,
+                        }) => {
+                            initial_pass = false;
+                            next_refresh_at = None;
+                            open_forwards_mode(
+                                &mut screen,
+                                &mut state,
+                                &outcome,
+                                &mut forwards.manager,
+                                server_index,
+                                session_id,
+                                session_label,
+                                block_id,
+                            )
+                            .await?;
+                        }
+                        Effect::Forward(action) => {
+                            initial_pass = false;
+                            next_refresh_at = None;
+                            run_forwards_action(
+                                &mut screen,
+                                &mut state,
+                                &outcome,
+                                forwards,
+                                action,
+                            )
+                            .await?;
+                        }
+                        // Keys do not ask for these.
+                        Effect::Discover { .. }
+                        | Effect::RestoreForwards { .. }
+                        | Effect::OpenBrowser(_) => {}
                     }
                 }
-            }
-            StepEvent::Selected(Selection::Rename { target, label }) => {
-                initial_pass = false;
-                next_refresh_at = None;
-                run_manage_op(
-                    &mut screen,
-                    &mut state,
-                    &mut outcome,
-                    ManageOp::Rename {
-                        target: &target,
-                        label: &label,
-                    },
-                )
-                .await?;
-            }
-            StepEvent::Selected(Selection::Kill { target }) => {
-                initial_pass = false;
-                next_refresh_at = None;
-                run_manage_op(
-                    &mut screen,
-                    &mut state,
-                    &mut outcome,
-                    ManageOp::Kill { target: &target },
-                )
-                .await?;
-            }
-            StepEvent::Selected(Selection::OpenForwards {
-                server_index,
-                session_id,
-                session_label,
-                block_id,
-            }) => {
-                initial_pass = false;
-                next_refresh_at = None;
-                open_forwards_mode(
-                    &mut screen,
-                    &mut state,
-                    &outcome,
-                    &mut forwards.manager,
-                    server_index,
-                    session_id,
-                    session_label,
-                    block_id,
-                )
-                .await?;
-            }
-            StepEvent::Selected(Selection::Forwards(action)) => {
-                initial_pass = false;
-                next_refresh_at = None;
-                run_forwards_action(&mut screen, &mut state, &outcome, forwards, action).await?;
             }
         }
     }
@@ -906,7 +893,7 @@ async fn run_picker_loop(
 #[allow(clippy::too_many_arguments)]
 async fn open_forwards_mode(
     screen: &mut Screen,
-    state: &mut PickerState,
+    state: &mut App,
     outcome: &DiscoveryOutcome,
     forwards: &mut ForwardManager,
     server_index: usize,
@@ -950,7 +937,7 @@ async fn open_forwards_mode(
 }
 
 async fn refresh_forwards_view(
-    state: &mut PickerState,
+    state: &mut App,
     server: &Server,
     server_name: &str,
     session_id: &str,
@@ -980,7 +967,7 @@ fn open_browser_url(url: &str) -> Feedback {
 
 async fn run_forwards_action(
     screen: &mut Screen,
-    state: &mut PickerState,
+    state: &mut App,
     outcome: &DiscoveryOutcome,
     forwards: &mut PickerForwards,
     action: ForwardsAction,
@@ -1369,7 +1356,7 @@ async fn run_forwards_action(
     Ok(())
 }
 
-fn ensure_forward_lock(state: &mut PickerState, forwards: &mut PickerForwards) -> bool {
+fn ensure_forward_lock(state: &mut App, forwards: &mut PickerForwards) -> bool {
     match forwards.ensure_lock() {
         Ok(true) => true,
         Ok(false) => {
@@ -2232,26 +2219,26 @@ mod tests {
             classify_attach_result(
                 "Attach failed",
                 "office".to_owned(),
-                Ok(app::AttachExit::Detached {
+                Ok(client::AttachExit::Detached {
                     session_id: "session:1".to_owned(),
                     block_id: "block:2".to_owned(),
                     double_detach: true,
                 }),
             ),
-            PostAttach::Quit
+            AttachOutcome::Quit
         );
 
         assert_eq!(
             classify_attach_result(
                 "Attach failed",
                 "office".to_owned(),
-                Ok(app::AttachExit::Detached {
+                Ok(client::AttachExit::Detached {
                     session_id: "session:1".to_owned(),
                     block_id: "block:2".to_owned(),
                     double_detach: false,
                 }),
             ),
-            PostAttach::Return {
+            AttachOutcome::Return {
                 focus: Some(FocusTarget {
                     server_name: "office".to_owned(),
                     session_id: "session:1".to_owned(),
@@ -2265,9 +2252,9 @@ mod tests {
             classify_attach_result(
                 "Create session failed",
                 "local".to_owned(),
-                Ok(app::AttachExit::BlockClosed),
+                Ok(client::AttachExit::BlockClosed),
             ),
-            PostAttach::Return {
+            AttachOutcome::Return {
                 focus: None,
                 feedback: Some(Feedback {
                     text: "The block closed".to_owned(),
@@ -2280,9 +2267,9 @@ mod tests {
             classify_attach_result(
                 "Create window failed",
                 "local".to_owned(),
-                Ok(app::AttachExit::SessionClosed),
+                Ok(client::AttachExit::SessionClosed),
             ),
-            PostAttach::Return {
+            AttachOutcome::Return {
                 focus: None,
                 feedback: Some(Feedback {
                     text: "The session closed".to_owned(),
@@ -2297,7 +2284,7 @@ mod tests {
                 "office".to_owned(),
                 Err(anyhow!("connection refused")),
             ),
-            PostAttach::Return {
+            AttachOutcome::Return {
                 focus: None,
                 feedback: Some(Feedback {
                     text: "Create window failed: connection refused".to_owned(),
@@ -2332,7 +2319,7 @@ mod tests {
             warnings: Vec::new(),
             attempted_any: true,
         };
-        let mut state = PickerState::new(
+        let mut state = App::new(
             outcome.choices.clone(),
             outcome.sessions.clone(),
             vec!["local".to_owned()],
@@ -2624,9 +2611,9 @@ mod tests {
             classify_attach_result(
                 "Attach failed",
                 "remote".to_owned(),
-                Ok(app::AttachExit::Cancelled { quit: false }),
+                Ok(client::AttachExit::Cancelled { quit: false }),
             ),
-            PostAttach::Return {
+            AttachOutcome::Return {
                 focus: None,
                 feedback: None,
             }
@@ -2635,16 +2622,16 @@ mod tests {
             classify_attach_result(
                 "Attach failed",
                 "remote".to_owned(),
-                Ok(app::AttachExit::Cancelled { quit: true }),
+                Ok(client::AttachExit::Cancelled { quit: true }),
             ),
-            PostAttach::Quit
+            AttachOutcome::Quit
         );
     }
 
     #[test]
     fn silent_auto_refresh_updates_status_and_ignores_transient_failures() {
         let mut outcome = DiscoveryOutcome::empty();
-        let mut state = PickerState::new(Vec::new(), Vec::new(), Vec::new());
+        let mut state = App::new(Vec::new(), Vec::new(), Vec::new());
         let server = Server {
             name: "office".to_owned(),
             address: "https://office.example".parse().unwrap(),
