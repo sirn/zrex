@@ -1,3 +1,16 @@
+//! The `zrex pick` picker: one model in a message loop.
+//!
+//! `runtime` turns terminal input, timers, and finished work into `app::Msg`
+//! values. `App::update` applies a message and pushes the `app::Effect` values
+//! for the I/O that the model does not do itself. `runtime` paints when
+//! `update` reports a change, runs the effects in order, and sends their
+//! results back as messages.
+//!
+//! Only `update` applies a message to the model, and only `Listing::of` derives
+//! a frame from it, so key handling and drawing cannot disagree.
+//! `App::prepare` keeps the scroll origins and matches of each painted frame
+//! for the keys that follow.
+
 mod app;
 mod forwards;
 mod keys;

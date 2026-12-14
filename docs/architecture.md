@@ -13,16 +13,22 @@
 | `src/config.rs` | Saved-server config (`config.toml`), detach key and picker layout resolution, and server alias resolution shared across CLI commands, `zrex ls`, and the picker |
 | `src/discovery.rs` | Shared streaming parallel local + saved server discovery (`DiscoveryStream`, `fan_out`), address deduplication, and deadline handling used by `zrex ls` and the picker |
 | `src/text.rs` | One-line control-character sanitization, display-width truncation, percent-decoding, and home-path shortening helpers shared across CLI, config, session, app, and picker |
-| `src/picker/mod.rs` | Instant-start picker event loop, streaming server discovery adapter, silent 3-second auto-refresh, and post-detach refresh for `zrex pick` (`zrex p`) |
+| `src/picker/mod.rs` | `zrex pick` (`zrex p`) entrypoint, server loading, per-server discovery queries, attach execution, and saved-forward state (`PickerForwards`) |
+| `src/picker/runtime.rs` | Picker loop: turns terminal input, timers, and finished work into messages, paints changes, runs effects (discovery task, attach handoff, manage and forwards actions), and arms the 3-second silent refresh deadline that the model keeps in `App::refresh_at` |
+| `src/picker/app.rs` | Picker model (`App`), `Msg` and `Effect` types, `update`, `prepare` (keeps the painted scroll origins and matches, and whether the open dialog fits), and text input editing |
+| `src/picker/app/discovery.rs` | Discovery messages: numbered passes (epochs), merge of per-server results, and which effects supersede or rerun a pass |
+| `src/picker/app/forwards.rs` | Forwards messages: opens the tab and sets the busy text before the runtime acts, then applies the results |
+| `src/picker/app/keys.rs` | Key messages: what each key does in each mode and which effect it asks for |
+| `src/picker/app/manage.rs` | Rename and kill in the model: busy text, result, and the dialog cursor when the listed servers change |
+| `src/picker/listing.rs` | `Listing::of(&App, Rect)`: frame layout, status line, fuzzy matches, tree rows or the hint that replaces them, scroll origins, dialog rows and choices, and forwards tab rows |
 | `src/picker/model.rs` | Picker domain models (`Target`, `SessionChoice`, `ManageTarget`, `ProgramStatus`) and target assembly |
 | `src/picker/style.rs` | Compact and tree row styling (`Vec<StyledSpan>` per row), right-aligned column layout, and display-width truncation |
-| `src/picker/manage.rs` | In-place session/window/block management (`rename`/`kill`) RPC execution and refresh handling |
-| `src/picker/state.rs` | Picker state machine (`PickerState`), text input editing, fuzzy matching, and manage choice construction |
-| `src/picker/tree.rs` | Tree-layout line builders (`Target`, `Session`, `Manage`) and viewport scrolling |
-| `src/picker/screen.rs` | Alternate screen and `ratatui::Terminal` ownership, raw-mode guard (`RawModeGuard`), and incremental async discovery stepping (`Screen::step_until`) |
-| `src/picker/view/` | Frame composition with the `windows`/`agents` tab bar (`view/mod.rs`), list rows (`attach.rs`, `forwards.rs`), centred dialogs (`dialog.rs`), and span-to-`Line` conversion (`rows.rs`) |
+| `src/picker/manage.rs` | Rename and kill RPC execution (`ManageOp`, `run_manage_op`) and the new listing of the changed server |
+| `src/picker/tree.rs` | Tree-layout line builders (`Target`, `Session`, `Manage`) |
+| `src/picker/screen.rs` | Alternate screen and `ratatui::Terminal` ownership for one picker visit (`Screen`) and the raw-mode guard (`RawModeGuard`) |
+| `src/picker/view/` | Draws `App` and its `Listing` without changing them: frame and `windows`/`agents` tab bar (`view/mod.rs`), list rows (`attach.rs`, `forwards.rs`), centred dialogs (`dialog.rs`), and span-to-`Line` conversion (`rows.rs`) |
 | `src/picker/theme.rs` | Semantic styles per `StyleRole` from the eight ANSI palette colors, honoring `NO_COLOR` |
-| `src/picker/keys.rs` | Quit/detach key predicates and the queued quit-key drain used across picker and attach |
+| `src/picker/keys.rs` | Quit and detach key predicates and the queued quit-key drain after a return from attach |
 | `src/picker/forwards.rs` | Interactive `Ctrl-F` forwards view model (`ForwardsView`), key/action handling (`ForwardsAction`), and live forward/listening-port fetching |
 | `src/forward/mod.rs` | `zrex forward` (`fwd`) subcommand dispatch (`new`, `open`, `share`, `ssh-agent`, `ls`, `close`), multi-server listing, and table/JSON/quiet formatting |
 | `src/forward/spec.rs` | SSH-style `-L`/`-R` TCP and Unix socket spec parsing, `open`/`share` target parsing, and URL host/port rewriting |
@@ -45,6 +51,16 @@
 | `src/rex/data.rs` | `/api/data` terminal stream client (`rex.data.terminal.v1`), binary handshake (`HELLO`/`WELCOME`), and `RESUME` support |
 | `src/rex/bytes.rs` | `/api/data` raw byte-stream client (`rex.data.bytes.v1`), binary handshake, and bidirectional `relay_io` for tunnel connections |
 | `src/rex/stream.rs` | `GHOSTSNP` snapshot framing, in-band Rex APC message extraction, server-answered DSR query suppression, and `zrex:` OSC 0/2 window-title prefixing |
+
+## Picker Loop
+
+The picker keeps its facts in one model, `App`. The runtime turns terminal input, timers, and finished work into `Msg` values. `App::update` applies each message and asks for I/O with `Effect` values. The runtime runs the effects in order and sends their results back as messages.
+
+`update` is the only code that applies a message to the model, and it does no I/O. After startup, two writes occur outside it. `App::prepare` stores the scroll origins and matches of the painted frame, and whether the open dialog fits in it. The runtime arms the refresh deadline `App::refresh_at`, clears it when a pass starts, and clears the busy text before an attach. `update` also clears the deadline when a pass is due or ends, and the runtime waits for the deadline that the model holds.
+
+`Listing::of` is the only code that derives a frame from the model and the terminal size. The view draws that `Listing`, and later keys read what `prepare` stored from it. Key handling and `Listing::of` also share `manage_choices`, so a dialog acts on the choices that it shows.
+
+Each discovery pass has a number, `discovery_epoch`. `update` drops the messages of an older pass.
 
 ## Protocol Overview
 
