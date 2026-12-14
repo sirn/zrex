@@ -71,7 +71,7 @@ impl Listing {
             &matches,
             &app.targets,
             &app.sessions,
-            &app.servers,
+            &app.server_names(),
             host_forwards,
         );
         if !is_nested(app) {
@@ -438,7 +438,7 @@ mod tests {
         App, Feedback, Mode, sample_fixture, send_key, split_fixture, type_text,
     };
     use crate::picker::forwards::ForwardsView;
-    use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
+    use crate::picker::model::{ProgramState, SessionChoice, Target, test_servers, test_target};
     use crate::picker::tree::TreeLine;
     use crate::picker::view::{render_rows, row_selected};
     use crate::session::ListeningPort;
@@ -539,8 +539,9 @@ mod tests {
 
     #[test]
     fn the_dialog_origin_is_sticky_and_clamped_to_its_list() {
-        let servers = (0..20).map(|index| format!("host{index:02}")).collect();
-        let mut app = App::new(Vec::new(), Vec::new(), servers);
+        let names: Vec<String> = (0..20).map(|index| format!("host{index:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut app = App::new(Vec::new(), Vec::new(), test_servers(&names));
         press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
         // Five servers fit between the borders, above the name box and hints.
         assert_eq!(dialog_origin(&mut app, SEVEN_ROWS), 0);
@@ -560,11 +561,11 @@ mod tests {
     /// Six sessions on each of two hosts and no windows, so a dialog's list is a
     /// heading, six rows, a second heading (row 7), and six more rows.
     fn two_host_sessions() -> App {
-        let servers = vec!["local".to_owned(), "office".to_owned()];
+        let servers = test_servers(&["local", "office"]);
         let sessions = (0..12)
             .map(|index| SessionChoice {
                 server_index: index / 6,
-                server_name: servers[index / 6].clone(),
+                server_name: servers[index / 6].name.clone(),
                 session_id: format!("session:{index}"),
                 label: format!("job{index:02}"),
             })

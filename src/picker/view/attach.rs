@@ -116,11 +116,7 @@ fn build(
                     ));
                     spans
                 } else {
-                    styled_forward_row(
-                        app.servers.get(*server_index).map(String::as_str),
-                        entry,
-                        columns,
-                    )
+                    styled_forward_row(app.server_name(*server_index).as_deref(), entry, columns)
                 };
                 rows::line(&spans, &[], false, columns, theme)
             }

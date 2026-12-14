@@ -1,39 +1,32 @@
 use anyhow::{Result, anyhow};
 use tokio::time::{Duration, Instant, timeout_at};
 
-use super::app::{App, Feedback};
+use super::app::{App, Feedback, ManageResult};
 use super::model::ManageTarget;
-use super::screen::Screen;
-use super::{DiscoveryOutcome, ServerDiscovery, discover_with_control, format_prefixed_error};
+use super::{ServerDiscovery, discover_with_control, format_prefixed_error, missing_views_warning};
 use crate::config::{DISCOVERY_TIME, Server};
 use crate::rex::{control::Control, proto::ApiError};
 use crate::session;
 use crate::text::clean_one_line;
 
-pub(super) async fn run_manage_op(
-    screen: &mut Screen,
-    state: &mut App,
-    outcome: &mut DiscoveryOutcome,
-    op: ManageOp,
-) -> Result<()> {
-    let busy = op.busy_message();
+pub(super) async fn run_manage_op(app: &App, op: ManageOp) -> ManageResult {
     let ok_msg = op.ok_message();
     let err_prefix = op.err_prefix();
     let server_index = op.target().server_index;
-    state.set_busy(&busy);
-    screen.draw(state)?;
     let applied = apply_manage(
-        &outcome.servers[server_index],
+        &app.servers[server_index],
         op,
         Instant::now() + DISCOVERY_TIME,
         DISCOVERY_TIME,
     )
     .await;
-    let feedback = finish_manage(outcome, server_index, applied, ok_msg, &err_prefix);
-    state.clear_busy();
-    state.refresh(outcome.choices.clone(), outcome.sessions.clone(), feedback);
-    screen.drain_input()?;
-    Ok(())
+    finish_manage(
+        &app.servers[server_index],
+        server_index,
+        applied,
+        ok_msg,
+        &err_prefix,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,7 +42,7 @@ impl ManageOp {
         }
     }
 
-    fn busy_message(&self) -> String {
+    pub(super) fn busy_message(&self) -> String {
         match self {
             Self::Rename { target, .. } => format!("Renaming {}…", target.kind_name()),
             Self::Kill { target } => target.kill_progress_message(),
@@ -135,26 +128,26 @@ async fn apply_manage(
 }
 
 fn finish_manage(
-    outcome: &mut DiscoveryOutcome,
+    server: &Server,
     server_index: usize,
     applied: ManageOutcome,
     ok_message: String,
     err_prefix: &str,
-) -> Feedback {
+) -> ManageResult {
     let mut refresh_note = None;
-    if let Some(refreshed) = applied.refreshed {
-        match refreshed {
-            Ok(discovery) => {
-                if let Some(warning) = outcome.replace_server(server_index, discovery) {
-                    refresh_note = Some(warning);
-                }
-            }
-            Err(error) => {
-                refresh_note = Some(format_prefixed_error("refresh failed", &error));
-            }
+    let mut refreshed = None;
+    match applied.refreshed {
+        Some(Ok(discovery)) => {
+            let name = clean_one_line(&server.name);
+            refresh_note = missing_views_warning(&name, discovery.missing_views);
+            refreshed = Some((server_index, discovery));
         }
+        Some(Err(error)) => {
+            refresh_note = Some(format_prefixed_error("refresh failed", &error));
+        }
+        None => {}
     }
-    match applied.result {
+    let feedback = match applied.result {
         Ok(()) => {
             let text = match refresh_note {
                 Some(note) => format!("{ok_message} ({note})"),
@@ -169,15 +162,26 @@ fn finish_manage(
             text: format_prefixed_error(err_prefix, &error),
             is_error: true,
         },
+    };
+    ManageResult {
+        feedback,
+        refreshed,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::picker::app::Msg;
     use crate::picker::model::{ManageScope, SessionChoice, test_target};
     use futures_util::StreamExt;
     use serde_json::{Value, json};
+
+    /// Puts a finished manage into the model, the way the runtime does.
+    fn land(app: &mut App, result: ManageResult) -> Feedback {
+        app.update(Msg::ManageDone(result), &mut Vec::new());
+        app.feedback.clone().expect("a manage reports what it did")
+    }
 
     #[tokio::test]
     async fn apply_manage_renames_and_kills_and_refreshes_server_in_place() {
@@ -341,48 +345,43 @@ mod tests {
         let initial = discover_with_control(&mut ctrl, &server, Instant::now() + DISCOVERY_TIME)
             .await
             .unwrap();
-        let mut outcome = DiscoveryOutcome {
-            server_slots: vec![1, 2],
-            servers: vec![
-                Server {
-                    name: server.name.clone(),
-                    address: format!("http://{addr}").parse().unwrap(),
-                },
-                other_server,
-            ],
-            sessions: vec![
-                SessionChoice {
-                    server_index: 0,
-                    server_name: "office".to_owned(),
-                    session_id: "session:1".to_owned(),
-                    label: "work".to_owned(),
-                },
-                SessionChoice {
-                    server_index: 1,
-                    server_name: "other".to_owned(),
-                    session_id: "session:other".to_owned(),
-                    label: "keep".to_owned(),
-                },
-            ],
-            choices: {
-                let mut c = initial.targets;
-                c.push(test_target(
-                    1,
-                    1,
-                    "[other] keep / 1 zsh",
-                    "session:other",
-                    "block:other",
-                ));
-                c
+        let servers = vec![
+            Server {
+                name: server.name.clone(),
+                address: format!("http://{addr}").parse().unwrap(),
             },
-            forwards: Vec::new(),
-            warnings: Vec::new(),
-            attempted_any: true,
+            other_server,
+        ];
+        let sessions = vec![
+            SessionChoice {
+                server_index: 0,
+                server_name: "office".to_owned(),
+                session_id: "session:1".to_owned(),
+                label: "work".to_owned(),
+            },
+            SessionChoice {
+                server_index: 1,
+                server_name: "other".to_owned(),
+                session_id: "session:other".to_owned(),
+                label: "keep".to_owned(),
+            },
+        ];
+        let targets = {
+            let mut c = initial.targets;
+            c.push(test_target(
+                1,
+                1,
+                "[other] keep / 1 zsh",
+                "session:other",
+                "block:other",
+            ));
+            c
         };
+        let mut app = App::new(targets, sessions, servers);
 
         // 1. Rename session.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Rename {
                 target: ManageTarget {
                     server_index: 0,
@@ -395,27 +394,23 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Renamed session".to_owned(),
             "Rename failed",
         );
-        assert!(!fb.is_error);
-        assert_eq!(outcome.sessions[0].label, "core");
+        assert!(!land(&mut app, result).is_error);
+        assert_eq!(app.sessions[0].label, "core");
         // Other server's session and target remain intact with valid session_index.
-        assert_eq!(outcome.sessions[1].label, "keep");
-        let other_target = outcome
-            .choices
-            .iter()
-            .find(|t| t.server_index == 1)
-            .unwrap();
+        assert_eq!(app.sessions[1].label, "keep");
+        let other_target = app.targets.iter().find(|t| t.server_index == 1).unwrap();
         assert_eq!(other_target.session_index, 1);
 
         // 2. Rename window.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Rename {
                 target: ManageTarget {
                     server_index: 0,
@@ -428,19 +423,19 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Renamed window".to_owned(),
             "Rename failed",
         );
-        assert!(!fb.is_error);
-        assert_eq!(outcome.choices[0].window_label.as_deref(), Some("api"));
+        assert!(!land(&mut app, result).is_error);
+        assert_eq!(app.targets[0].window_label.as_deref(), Some("api"));
 
         // 3. Rename block.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Rename {
                 target: ManageTarget {
                     server_index: 0,
@@ -453,20 +448,20 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Renamed block".to_owned(),
             "Rename failed",
         );
-        assert!(!fb.is_error);
-        assert_eq!(outcome.choices[0].block_label.as_deref(), Some("tests"));
-        assert_eq!(outcome.choices[0].label, "[office] core / 1.1 api / tests");
+        assert!(!land(&mut app, result).is_error);
+        assert_eq!(app.targets[0].block_label.as_deref(), Some("tests"));
+        assert_eq!(app.targets[0].label, "[office] core / 1.1 api / tests");
 
         // 4. Kill block:2 -> window now has 1 block.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
@@ -478,27 +473,23 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Closed block".to_owned(),
             "Kill failed",
         );
-        assert!(!fb.is_error);
+        assert!(!land(&mut app, result).is_error);
         assert_eq!(
-            outcome
-                .choices
-                .iter()
-                .filter(|t| t.server_index == 0)
-                .count(),
+            app.targets.iter().filter(|t| t.server_index == 0).count(),
             1
         );
-        assert_eq!(outcome.choices[0].window_block_count, 1);
+        assert_eq!(app.targets[0].window_block_count, 1);
 
         // 5. Kill window:1 -> session:1 remains with 0 windows.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
@@ -510,34 +501,26 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Closed window".to_owned(),
             "Kill failed",
         );
-        assert!(!fb.is_error);
+        assert!(!land(&mut app, result).is_error);
         assert_eq!(
-            outcome
-                .choices
-                .iter()
-                .filter(|t| t.server_index == 0)
-                .count(),
+            app.targets.iter().filter(|t| t.server_index == 0).count(),
             0
         );
         assert_eq!(
-            outcome
-                .sessions
-                .iter()
-                .filter(|s| s.server_index == 0)
-                .count(),
+            app.sessions.iter().filter(|s| s.server_index == 0).count(),
             1
         );
 
         // 6. Kill session:1 -> server 0 has 0 sessions, server 1 target's session_index remaps to 0.
         let applied = apply_manage(
-            &outcome.servers[0],
+            &app.servers[0],
             ManageOp::Kill {
                 target: ManageTarget {
                     server_index: 0,
@@ -549,19 +532,19 @@ mod tests {
             DISCOVERY_TIME,
         )
         .await;
-        let fb = finish_manage(
-            &mut outcome,
+        let result = finish_manage(
+            &app.servers[0],
             0,
             applied,
             "Destroyed session".to_owned(),
             "Kill failed",
         );
-        assert!(!fb.is_error);
-        assert_eq!(outcome.sessions.len(), 1);
-        assert_eq!(outcome.sessions[0].server_index, 1);
-        assert_eq!(outcome.choices.len(), 1);
-        assert_eq!(outcome.choices[0].server_index, 1);
-        assert_eq!(outcome.choices[0].session_index, 0);
+        assert!(!land(&mut app, result).is_error);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].server_index, 1);
+        assert_eq!(app.targets.len(), 1);
+        assert_eq!(app.targets[0].server_index, 1);
+        assert_eq!(app.targets[0].session_index, 0);
     }
 
     #[tokio::test]

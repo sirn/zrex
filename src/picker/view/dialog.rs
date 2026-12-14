@@ -33,7 +33,7 @@ pub(super) fn render(
             ..
         } => {
             let lines: Vec<Line<'static>> = state
-                .servers
+                .server_names()
                 .iter()
                 .enumerate()
                 .map(|(index, name)| {

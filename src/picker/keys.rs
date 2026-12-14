@@ -1,7 +1,6 @@
-use std::time::Duration;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-
+use super::runtime::Tty;
 use crate::config::DetachKey;
 
 pub(super) fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -50,9 +49,12 @@ pub(super) fn is_quit_key(code: KeyCode, modifiers: KeyModifiers, detach_key: De
 /// active) and returns true if a quit key (`Ctrl-C` or the configured detach
 /// key) was queued, enabling instant double-detach without re-entering the
 /// alternate screen.
-pub(super) fn take_queued_quit_key(detach_key: DetachKey) -> std::io::Result<bool> {
-    while event::poll(Duration::ZERO)? {
-        if let Event::Key(key) = event::read()?
+pub(super) fn take_queued_quit_key(
+    tty: &mut impl Tty,
+    detach_key: DetachKey,
+) -> std::io::Result<bool> {
+    while let Some(event) = tty.read_event()? {
+        if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
             && is_quit_key(key.code, key.modifiers, detach_key)
         {

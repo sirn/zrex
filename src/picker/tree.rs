@@ -192,15 +192,15 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use unicode_width::UnicodeWidthStr;
 
-    use crate::config::PickerLayout;
+    use crate::config::{PickerLayout, Server};
     use crate::forward::tunnel::{ForwardEntry, ForwardState};
     use crate::picker::app::{App, send_key, split_fixture, type_text};
-    use crate::picker::model::{ProgramState, SessionChoice, Target, test_target};
+    use crate::picker::model::{ProgramState, SessionChoice, Target, test_servers, test_target};
     use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
     use crate::session::TunnelFlavor;
 
-    fn tree_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
-        let servers = vec!["local".to_owned(), "office".to_owned()];
+    fn tree_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<Server>) {
+        let servers = test_servers(&["local", "office"]);
         let sessions = vec![
             SessionChoice {
                 server_index: 0,

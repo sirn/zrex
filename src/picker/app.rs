@@ -1,7 +1,12 @@
 //! The picker's model: `App` holds what the picker knows, `Msg` is what can
 //! happen to it, and `Effect` is what it asks its caller to do in return.
 
+mod discovery;
+mod forwards;
 mod keys;
+mod manage;
+
+pub(super) use discovery::ServerDiscoveryEvent;
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -11,13 +16,15 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
-use super::ServerDiscoveryEvent;
+use super::ServerDiscovery;
 use super::forwards::{ForwardsAction, ForwardsView};
 use super::listing::{self, Listing};
 use super::manage::ManageOp;
 use super::model::{ManageScope, ManageTarget, SessionChoice, Target, TargetKey};
-use crate::config::{DetachKey, PickerLayout};
+use crate::config::{DetachKey, PickerLayout, Server};
 use crate::forward::tunnel::ForwardEntry;
+use crate::session::ListeningPort;
+use crate::text::{clean_one_line, cleans_to};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Feedback {
@@ -33,9 +40,11 @@ pub(super) struct FocusTarget {
 }
 
 /// Everything that can happen to the model.
-#[derive(Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the old loop only sends keys")]
 pub(super) enum Msg {
+    /// The picker opened: the first pass starts.
+    Start {
+        has_configured_sources: bool,
+    },
     Key(KeyEvent),
     Resize(Rect),
     Tick,
@@ -43,58 +52,102 @@ pub(super) enum Msg {
     Discovery(DiscoveryMsg),
     Forwards(ForwardsMsg),
     Attached(AttachOutcome),
-    ManageDone(Feedback),
+    ManageDone(ManageResult),
     ForwardDone(ForwardOutcome),
 }
 
 /// What `update` asks its caller to do, since the model does no I/O itself.
 #[derive(Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "keys do not ask for every effect")]
 pub(super) enum Effect {
     Discover {
-        refresh: bool,
+        /// Runs without progress or warnings, behind a list that is current
+        /// enough to use.
+        silent: bool,
     },
     RestoreForwards {
-        server: String,
+        server: Server,
         live: HashSet<String>,
     },
     Attach(AttachSelection),
     Manage(ManageOp),
     OpenForwards(ForwardsTarget),
     Forward(ForwardsAction),
+    #[expect(dead_code, reason = "the forwards actions still open the browser")]
     OpenBrowser(String),
+    /// The first pass had no server to try.
+    NoServer,
     Quit,
 }
 
+/// One discovery pass, named by `epoch` so that results from a superseded pass
+/// are dropped. `pending` names the servers that have not answered yet.
 #[derive(Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "discovery still reaches the model outside `update`"
-)]
 pub(super) enum DiscoveryMsg {
-    Started,
-    Finished,
+    Started {
+        epoch: u64,
+        pending: Vec<String>,
+    },
+    Server {
+        epoch: u64,
+        event: ServerDiscoveryEvent,
+        pending: Vec<String>,
+    },
+    Finished {
+        epoch: u64,
+    },
 }
 
-#[derive(Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "forwards still reach the model outside `update`")]
+impl DiscoveryMsg {
+    fn epoch(&self) -> u64 {
+        match self {
+            Self::Started { epoch, .. } | Self::Server { epoch, .. } | Self::Finished { epoch } => {
+                *epoch
+            }
+        }
+    }
+}
+
+/// What a finished rename or kill changed.
+pub(super) struct ManageResult {
+    pub(super) feedback: Feedback,
+    /// The server, by index, as it was listed again after the change.
+    pub(super) refreshed: Option<(usize, ServerDiscovery)>,
+}
+
 pub(super) enum ForwardsMsg {
-    Pruned { active: usize, closed: Vec<String> },
-    Restored { server: String, feedback: Feedback },
+    /// What the idle clock found in the tunnels this picker runs.
+    Pruned {
+        active: usize,
+        closed: Vec<String>,
+    },
+    Restored {
+        feedback: Feedback,
+    },
+}
+
+/// What the forwards tab lists, as it was last fetched.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ForwardsList {
+    pub(super) entries: Vec<ForwardEntry>,
+    pub(super) ports: Vec<ListeningPort>,
+    pub(super) error: Option<String>,
 }
 
 /// What a finished forwards action changed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ForwardOutcome {
-    pub(super) feedback: Feedback,
+    /// `None` when the new list speaks for itself.
+    pub(super) feedback: Option<Feedback>,
+    /// `None` when the action did not fetch the tab's lists again.
+    pub(super) loaded: Option<ForwardsList>,
     pub(super) closed: Vec<String>,
     pub(super) active: usize,
 }
 
-/// How an attached block gave the terminal back.
+/// How an attached block gave the terminal back to the picker. Quitting from
+/// one ends the loop instead, so it is not an outcome the model sees.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AttachOutcome {
-    Quit,
     Return {
         focus: Option<FocusTarget>,
         feedback: Option<Feedback>,
@@ -108,15 +161,6 @@ impl AttachOutcome {
             feedback: Some(Feedback { text, is_error }),
         }
     }
-}
-
-/// Why the old loop's screen step gave control back.
-pub(super) enum StepEvent {
-    Effects(Vec<Effect>),
-    Discovery(ServerDiscoveryEvent),
-    DiscoveryFinished,
-    FlushPending,
-    AutoRefresh,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -331,7 +375,24 @@ pub(super) enum Mode {
 pub(super) struct App {
     pub(super) targets: Vec<Target>,
     pub(super) sessions: Vec<SessionChoice>,
-    pub(super) servers: Vec<String>,
+    /// The servers that answered, in the order of their discovery slots.
+    pub(super) servers: Vec<Server>,
+    /// The discovery slot of each entry in `servers`.
+    server_slots: Vec<usize>,
+    /// The configuration names a server, whether or not it can be reached.
+    pub(super) has_configured_sources: bool,
+    /// A pass found something to connect to, even if that failed.
+    attempted_any: bool,
+    /// The number of the newest discovery pass.
+    pub(super) discovery_epoch: u64,
+    /// The newest pass shows no progress and hides its failures.
+    discovery_silent: bool,
+    /// The newest pass has not finished.
+    pub(super) discovering: bool,
+    /// True until the first pass ends or the user acts on its results.
+    initial_pass: bool,
+    /// Results that wait for an open dialog to close.
+    pending_updates: Vec<ServerDiscoveryEvent>,
     pub(super) labels: Vec<String>,
     pub(super) matcher: SkimMatcherV2,
     pub(super) attach_input: TextInput,
@@ -355,22 +416,30 @@ pub(super) struct App {
     /// the list shows under each host.
     pub(super) forwards: Vec<(usize, ForwardEntry)>,
     detach_key: DetachKey,
-    size: Rect,
-    #[expect(dead_code, reason = "the old loop keeps the refresh deadline itself")]
-    refresh_at: Option<Instant>,
+    pub(super) size: Rect,
+    /// When the next silent refresh starts. `None` while a pass runs.
+    pub(super) refresh_at: Option<Instant>,
 }
 
 impl App {
     pub(super) fn new(
         targets: Vec<Target>,
         sessions: Vec<SessionChoice>,
-        servers: Vec<String>,
+        servers: Vec<Server>,
     ) -> Self {
         let labels = targets.iter().map(Target::search_text).collect();
         let mut state = Self {
             targets,
             sessions,
+            server_slots: (0..servers.len()).collect(),
             servers,
+            has_configured_sources: false,
+            attempted_any: false,
+            discovery_epoch: 0,
+            discovery_silent: false,
+            discovering: false,
+            initial_pass: true,
+            pending_updates: Vec::new(),
             labels,
             matcher: SkimMatcherV2::default(),
             attach_input: TextInput::default(),
@@ -400,13 +469,62 @@ impl App {
     /// Applies `msg` and pushes what it asks for onto `effects`. The caller
     /// redraws the frame when this returns true.
     pub(super) fn update(&mut self, msg: Msg, effects: &mut Vec<Effect>) -> bool {
-        match msg {
+        let first_new = effects.len();
+        let changed = match msg {
+            Msg::Start {
+                has_configured_sources,
+            } => {
+                self.has_configured_sources = has_configured_sources;
+                self.request_discovery(false, effects);
+                false
+            }
             Msg::Key(key) => keys::update_key(self, key, effects),
             Msg::Resize(size) => {
                 self.size = size;
                 true
             }
-            _ => false,
+            Msg::RefreshDue => {
+                self.refresh_at = None;
+                self.request_discovery(true, effects);
+                false
+            }
+            Msg::Attached(AttachOutcome::Return { focus, feedback }) => {
+                self.reset_after_attach(focus, feedback);
+                self.request_discovery(false, effects);
+                true
+            }
+            Msg::Discovery(msg) => discovery::update_discovery(self, msg, effects),
+            Msg::ManageDone(result) => {
+                manage::apply_manage_result(self, result);
+                true
+            }
+            Msg::ForwardDone(outcome) => {
+                forwards::apply_forward_outcome(self, outcome);
+                true
+            }
+            Msg::Forwards(msg) => {
+                forwards::apply_forwards_msg(self, msg);
+                true
+            }
+            // Nothing drawn depends on the clock.
+            Msg::Tick => false,
+        };
+        self.note_action(first_new, effects);
+        if let Some(effect) = effects.get(first_new) {
+            self.begin_effect(effect);
+        }
+        // The message can have closed the dialog that held results back.
+        changed | discovery::apply_pending(self)
+    }
+
+    /// Shows what `effect` is about to do. The frame painted before it runs is
+    /// the only one until its result lands.
+    fn begin_effect(&mut self, effect: &Effect) {
+        match effect {
+            Effect::Manage(op) => manage::begin_manage(self, op),
+            Effect::OpenForwards(target) => forwards::open_forwards_tab(self, target),
+            Effect::Forward(action) => forwards::begin_forwards_action(self, action),
+            _ => {}
         }
     }
 
@@ -476,6 +594,7 @@ impl App {
         self.active_forwards_count = count;
     }
 
+    #[cfg(test)]
     pub(super) fn set_forwards(&mut self, forwards: Vec<(usize, ForwardEntry)>) {
         self.forwards = forwards;
     }
@@ -528,15 +647,20 @@ impl App {
     /// Applies an incremental server discovery update while preserving the
     /// user's active filter query, selection, and pending focus (until either
     /// the target arrives, the user interacts, or all servers finish).
+    #[cfg(test)]
     pub(super) fn apply_server_update(
         &mut self,
         targets: Vec<Target>,
         sessions: Vec<SessionChoice>,
-        servers: Vec<String>,
+        servers: Vec<Server>,
         warning: Option<String>,
         still_loading: bool,
     ) {
-        self.update_entries(targets, sessions, Some(servers), still_loading);
+        self.change_entries(still_loading, |app| {
+            app.targets = targets;
+            app.sessions = sessions;
+            app.servers = servers;
+        });
         if let Some(warning) = warning {
             self.discovery_warnings.push(warning);
         }
@@ -546,14 +670,14 @@ impl App {
     /// active filter query and selection (or focusing `pending_focus` if the
     /// user has not navigated since returning from attach).
     #[cfg(test)]
-    pub(super) fn apply_discovery(
+    pub(super) fn replace_listing(
         &mut self,
         targets: Vec<Target>,
         sessions: Vec<SessionChoice>,
-        servers: Vec<String>,
+        servers: Vec<Server>,
         warning: Option<Feedback>,
     ) {
-        self.update_entries(targets, sessions, Some(servers), false);
+        self.apply_server_update(targets, sessions, servers, None, false);
         self.loading.clear();
         self.refreshing = false;
         if self.feedback.is_none() {
@@ -561,36 +685,23 @@ impl App {
         }
     }
 
-    pub(super) fn refresh(
-        &mut self,
-        targets: Vec<Target>,
-        sessions: Vec<SessionChoice>,
-        feedback: Feedback,
-    ) {
+    /// Returns to the list after a manage, with what `change` did to it.
+    pub(super) fn refresh(&mut self, feedback: Feedback, change: impl FnOnce(&mut Self)) {
         self.pending_focus = None;
         self.discovery_warnings.clear();
         self.mode = Mode::Attach;
         let still_loading = !self.loading.is_empty();
-        self.update_entries(targets, sessions, None, still_loading);
+        self.change_entries(still_loading, change);
         self.feedback = Some(feedback);
     }
 
-    fn update_entries(
-        &mut self,
-        targets: Vec<Target>,
-        sessions: Vec<SessionChoice>,
-        servers: Option<Vec<String>>,
-        still_loading: bool,
-    ) {
+    /// Changes the listed servers and keeps the selection on the same row.
+    fn change_entries(&mut self, still_loading: bool, change: impl FnOnce(&mut Self)) {
         let prev = self.selected_identity();
         let prev_selected = self.attach_selected;
         let prev_first = self.attach_first;
 
-        self.targets = targets;
-        self.sessions = sessions;
-        if let Some(servers) = servers {
-            self.servers = servers;
-        }
+        change(self);
         self.labels = self.targets.iter().map(Target::search_text).collect();
         self.rematch();
         self.attach_first = prev_first;
@@ -628,16 +739,28 @@ impl App {
         }
     }
 
+    pub(super) fn server_name(&self, server_index: usize) -> Option<String> {
+        self.servers
+            .get(server_index)
+            .map(|server| clean_one_line(&server.name))
+    }
+
+    pub(super) fn server_names(&self) -> Vec<String> {
+        (0..self.servers.len())
+            .filter_map(|index| self.server_name(index))
+            .collect()
+    }
+
     fn is_on_server(&self, target: &Target, server_name: &str) -> bool {
         self.servers
             .get(target.server_index)
-            .is_some_and(|name| name == server_name)
+            .is_some_and(|server| cleans_to(&server.name, server_name))
     }
 
     fn selected_identity(&self) -> Option<(String, TargetKey)> {
         let &index = self.match_targets.get(self.attach_selected)?;
         let target = &self.targets[index];
-        let server = self.servers.get(target.server_index)?.clone();
+        let server = self.server_name(target.server_index)?;
         Some((server, target.key()))
     }
 
@@ -943,10 +1066,10 @@ pub(super) fn type_text(app: &mut App, text: &str) {
 }
 
 #[cfg(test)]
-pub(super) fn sample_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
-    use crate::picker::model::test_target;
+pub(super) fn sample_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<Server>) {
+    use crate::picker::model::{test_servers, test_target};
 
-    let servers = vec!["local".to_owned(), "office".to_owned()];
+    let servers = test_servers(&["local", "office"]);
     let sessions = vec![
         SessionChoice {
             server_index: 0,
@@ -969,10 +1092,10 @@ pub(super) fn sample_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>)
 }
 
 #[cfg(test)]
-pub(super) fn split_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
-    use crate::picker::model::test_target_full;
+pub(super) fn split_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<Server>) {
+    use crate::picker::model::{test_servers, test_target_full};
 
-    let servers = vec!["local".to_owned()];
+    let servers = test_servers(&["local"]);
     let sessions = vec![
         SessionChoice {
             server_index: 0,
@@ -1040,15 +1163,15 @@ pub(super) fn split_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::picker::model::{ProgramState, test_target};
+    use crate::picker::model::{ProgramState, test_servers, test_target};
     use crate::picker::view::{render_rows, render_text, row_selected, row_texts};
 
     fn chars(text: &str) -> Vec<char> {
         text.chars().collect()
     }
 
-    fn agents_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<String>) {
-        let servers = vec!["local".to_owned(), "office".to_owned()];
+    fn agents_fixture() -> (Vec<Target>, Vec<SessionChoice>, Vec<Server>) {
+        let servers = test_servers(&["local", "office"]);
         let sessions = vec![
             SessionChoice {
                 server_index: 0,
@@ -1348,7 +1471,7 @@ mod tests {
 
     #[test]
     fn empty_server_allows_ctrl_n_and_ignores_ctrl_t() {
-        let servers = vec!["local".to_owned()];
+        let servers = test_servers(&["local"]);
         let mut state = App::new(Vec::new(), Vec::new(), servers);
 
         // Ctrl-T, Ctrl-R, Ctrl-K are ignored when there are no sessions.
@@ -1621,7 +1744,7 @@ mod tests {
 
     #[test]
     fn empty_windows_still_allow_renaming_and_killing_sessions() {
-        let servers = vec!["local".to_owned()];
+        let servers = test_servers(&["local"]);
         let sessions = vec![SessionChoice {
             server_index: 0,
             server_name: "local".to_owned(),
@@ -1700,14 +1823,14 @@ mod tests {
         });
         let mut updated = targets;
         updated[2].block_label = Some("logs".to_owned());
-        state.refresh(
-            updated,
-            sessions,
-            Feedback {
-                text: "Renamed block to logs".to_owned(),
-                is_error: false,
-            },
-        );
+        let renamed = Feedback {
+            text: "Renamed block to logs".to_owned(),
+            is_error: false,
+        };
+        state.refresh(renamed, |app| {
+            app.targets = updated;
+            app.sessions = sessions;
+        });
         assert_eq!(state.attach_input.text(), "dev");
         assert_eq!(
             state.feedback,
@@ -1804,7 +1927,7 @@ mod tests {
 
         // When discovery finishes with a new server order (office moved to index 0),
         // the detached block stays highlighted and the refreshing banner clears.
-        let reordered_servers = vec!["office".to_owned(), "local".to_owned()];
+        let reordered_servers = test_servers(&["office", "local"]);
         let reordered_sessions = vec![
             SessionChoice {
                 server_index: 0,
@@ -1823,7 +1946,7 @@ mod tests {
             test_target(0, 0, "[office] api / 1 nvim", "session:2", "block:2"),
             test_target(1, 1, "[local] work / 1 zsh", "session:1", "block:1"),
         ];
-        state.apply_discovery(
+        state.replace_listing(
             reordered_targets,
             reordered_sessions,
             reordered_servers,
@@ -1861,7 +1984,7 @@ mod tests {
             "session:new",
             "block:new",
         ));
-        state.apply_discovery(new_targets, new_sessions, servers, None);
+        state.replace_listing(new_targets, new_sessions, servers, None);
         assert_eq!(
             send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
             vec![Effect::Attach(AttachSelection::Existing(2))]
@@ -1887,7 +2010,7 @@ mod tests {
             vec![]
         );
 
-        state.apply_discovery(targets, sessions, servers, None);
+        state.replace_listing(targets, sessions, servers, None);
         // Selection stays on [local] work (index 0) instead of snapping back to [office] api.
         assert_eq!(
             send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
@@ -2045,7 +2168,7 @@ mod tests {
         refreshed_targets[6] = refreshed_targets[6]
             .clone()
             .with_status(ProgramState::Working, "working claude");
-        state.apply_discovery(refreshed_targets, sessions, servers, None);
+        state.replace_listing(refreshed_targets, sessions, servers, None);
         assert_eq!(state.view, AttachView::Agents);
         assert_eq!(state.match_targets, vec![5, 4, 6, 7, 3, 2, 1]);
         assert_eq!(state.match_targets[state.attach_selected], 6);
@@ -2101,14 +2224,14 @@ mod tests {
         assert_eq!(state.view, AttachView::Agents);
         assert!(matches!(state.mode, Mode::Attach));
 
-        state.refresh(
-            targets,
-            sessions,
-            Feedback {
-                text: "Renamed window".to_owned(),
-                is_error: false,
-            },
-        );
+        let renamed = Feedback {
+            text: "Renamed window".to_owned(),
+            is_error: false,
+        };
+        state.refresh(renamed, |app| {
+            app.targets = targets;
+            app.sessions = sessions;
+        });
         assert_eq!(state.view, AttachView::Agents);
     }
 
@@ -2128,6 +2251,11 @@ mod tests {
         );
 
         // Moving to the second target emits its server/session/block.
+        assert!(matches!(state.mode, Mode::Forwards(_)));
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
         assert_eq!(
             send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
             vec![]

@@ -317,6 +317,17 @@ pub(super) struct TestRow {
 
 #[cfg(test)]
 pub(super) fn render_buffer(state: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let listing = state.prepare(Rect::new(0, 0, width, height));
+    frame_buffer(state, listing.as_ref(), width, height)
+}
+
+#[cfg(test)]
+fn frame_buffer(
+    state: &App,
+    listing: Option<&Listing>,
+    width: u16,
+    height: u16,
+) -> ratatui::buffer::Buffer {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -324,8 +335,8 @@ pub(super) fn render_buffer(state: &mut App, width: u16, height: u16) -> ratatui
     let theme = Theme::colored();
     terminal
         .draw(|frame| {
-            if let Some(listing) = state.prepare(frame.area()) {
-                render(frame, state, &listing, &theme);
+            if let Some(listing) = listing {
+                render(frame, state, listing, &theme);
             }
         })
         .expect("draw frame");
@@ -334,9 +345,14 @@ pub(super) fn render_buffer(state: &mut App, width: u16, height: u16) -> ratatui
 
 #[cfg(test)]
 pub(super) fn render_rows(state: &mut App, width: u16, height: u16) -> Vec<TestRow> {
+    buffer_rows(&render_buffer(state, width, height))
+}
+
+#[cfg(test)]
+fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<TestRow> {
     use ratatui::style::Color;
 
-    let buffer = render_buffer(state, width, height);
+    let (width, height) = (buffer.area.width, buffer.area.height);
     (0..height)
         .map(|y| {
             let text = (0..width)
@@ -369,6 +385,17 @@ pub(super) fn render_text(state: &mut App, width: u16, height: u16) -> Vec<Strin
     row_texts(&render_rows(state, width, height))
 }
 
+/// The frame as a painter draws it from the listing it was given, if any.
+#[cfg(test)]
+pub(super) fn frame_text(
+    state: &App,
+    listing: Option<&Listing>,
+    width: u16,
+    height: u16,
+) -> Vec<String> {
+    row_texts(&buffer_rows(&frame_buffer(state, listing, width, height)))
+}
+
 const AGENTS_BINDINGS: &[(&str, &str)] = &[
     ("←/→", "tab"),
     ("^G", "windows"),
@@ -395,10 +422,13 @@ const ATTACH_BINDINGS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::sample_fixture;
-    use super::{render_buffer, render_text};
-    use crate::picker::app::{App, Feedback};
+    use super::super::app::{sample_fixture, send_key};
+    use super::{frame_text, render_buffer, render_text};
+    use crate::picker::app::{App, Feedback, Mode};
+    use crate::picker::forwards::ForwardsView;
+    use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
     use ratatui::style::Color;
 
     /// Coordinates of the first cell of `needle`, found by scanning the buffer
@@ -465,6 +495,36 @@ mod tests {
         let text = render_text(&mut state, 100, 30).join("\n");
         assert!(!text.contains("Starting forward…"), "{text}");
         assert!(text.contains("Closed forward"), "{text}");
+    }
+
+    /// The terminal can shrink after the listing was derived and before it is
+    /// drawn. The resize event then repaints it, so this frame only has to
+    /// survive.
+    #[test]
+    fn a_listing_for_a_larger_terminal_does_not_panic() {
+        for key in [None, Some('k'), Some('r'), Some('n'), Some('f')] {
+            let (targets, sessions, servers) = sample_fixture();
+            let mut state = App::new(targets, sessions, servers);
+            if key == Some('f') {
+                state.mode = Mode::Forwards(Box::new(ForwardsView::new(
+                    0,
+                    "local".to_owned(),
+                    "session:1".to_owned(),
+                    "work".to_owned(),
+                    None,
+                )));
+            } else if let Some(key) = key {
+                send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
+            }
+            let listing = state.prepare(Rect::new(0, 0, 100, 30)).expect("listing");
+            assert_eq!(
+                listing.dialog.is_some(),
+                matches!(key, Some('k' | 'r' | 'n'))
+            );
+            for (width, height) in [(60, 12), (23, 8), (8, 2), (1, 1)] {
+                frame_text(&state, Some(&listing), width, height);
+            }
+        }
     }
 
     #[test]
