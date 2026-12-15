@@ -3,17 +3,18 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Server- and program-provided text must not send terminal escapes or span
 /// multiple lines.
 pub fn clean_one_line(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    one_line_chars(text).collect()
+}
+
+/// Same as `clean_one_line(text) == clean`, without building the string.
+pub fn cleans_to(text: &str, clean: &str) -> bool {
+    one_line_chars(text).eq(clean.chars())
+}
+
+fn one_line_chars(text: &str) -> impl Iterator<Item = char> {
+    text.trim_matches(|c: char| c.is_control() || c.is_whitespace())
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
 }
 
 pub fn clean_truncated(text: &str, max_chars: usize) -> String {
@@ -112,6 +113,22 @@ fn shorten_home_with(path: &str, home: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleans_to_agrees_with_clean_one_line() {
+        for text in [
+            "office",
+            "  office  ",
+            "\x1boff\nice\t",
+            "\x07",
+            "",
+            "a\u{a0}",
+        ] {
+            let clean = clean_one_line(text);
+            assert!(cleans_to(text, &clean), "{text:?}");
+            assert!(!cleans_to(text, &format!("{clean}x")), "{text:?}");
+        }
+    }
 
     #[test]
     fn clean_one_line_replaces_control_chars_and_trims() {

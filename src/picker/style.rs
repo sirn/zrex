@@ -1,7 +1,8 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::model::{ProgramState, SessionChoice, Target};
-use crate::text::{prefix_to_columns, truncate_to_columns};
+use super::model::{ProgramState, Target};
+use crate::forward::tunnel::{ForwardEntry, ForwardState};
+use crate::text::{clean_one_line, prefix_to_columns, truncate_to_columns};
 
 const RIGHT_COLUMN_GAP: usize = 2;
 
@@ -9,6 +10,9 @@ const RIGHT_COLUMN_GAP: usize = 2;
 pub(super) enum StyleRole {
     Server,
     Label,
+    /// Host-level decoration such as a tunnel. Dimmed by the theme so it never
+    /// competes with the window rows a reader actually navigates.
+    Forward,
     Separator,
     Title,
     Status(ProgramState),
@@ -22,14 +26,53 @@ pub(super) struct StyledSpan {
     pub(super) search_offset: Option<usize>,
 }
 
-impl SessionChoice {
-    pub(super) fn styled_row(&self, columns: usize) -> Vec<StyledSpan> {
-        styled_label(&self.display_name(), columns)
-    }
-}
-
 pub(super) fn styled_server_row(server_name: &str, columns: usize) -> Vec<StyledSpan> {
     styled_label(&format!("[{server_name}]"), columns)
+}
+
+/// A tunnel as the picker lists it: `-L :8080 -> localhost:8080` for a dial
+/// forward, `-R localhost:5660 -> :5660` for a listen one. The arrow always
+/// points from the listening side to the connecting side, which is the order
+/// the forwards tab uses, so one tunnel reads the same in both places.
+/// `server` adds the host prefix that flat rows carry; grouped rows leave it
+/// out.
+pub(super) fn styled_forward_row(
+    server: Option<&str>,
+    entry: &ForwardEntry,
+    columns: usize,
+) -> Vec<StyledSpan> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut remaining = columns;
+    if let Some(server) = server {
+        let prefix = format!("[{}] ", clean_one_line(server));
+        let width = push_truncated_span(&mut spans, StyleRole::Server, &prefix, remaining, None);
+        remaining = remaining.saturating_sub(width);
+        if remaining == 0 {
+            return spans;
+        }
+    }
+    let direction = if entry.ssh_agent {
+        "agent"
+    } else if entry.flavor.is_dial() {
+        "-L"
+    } else {
+        "-R"
+    };
+    let text = format!(
+        "{direction} {} -> {}",
+        entry.listen.as_deref().unwrap_or("-"),
+        entry.connect.as_deref().unwrap_or("-"),
+    );
+    let role = match entry.state {
+        ForwardState::Active => StyleRole::Forward,
+        ForwardState::Away => StyleRole::Status(ProgramState::Blocked),
+        ForwardState::Orphaned => StyleRole::Status(ProgramState::Error),
+    };
+    push_truncated_span(&mut spans, role, &text, remaining, None);
+    spans
 }
 
 fn push_truncation_result(

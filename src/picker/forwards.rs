@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use super::state::TextInput;
+use super::app::{ForwardsList, TextInput};
 use crate::forward::spec::{Direction, ForwardSpec, parse_forward_spec};
 use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardState, list_server_forwards};
 use crate::rex::control::Control;
@@ -104,6 +104,30 @@ impl ForwardsView {
         }
     }
 
+    /// The ssh-agent forward that this picker runs for the tab's session.
+    pub(super) fn local_agent_block(&self) -> Option<&str> {
+        self.forwards
+            .iter()
+            .find(|entry| {
+                entry.ssh_agent && entry.owned_locally && entry.session_id == self.session_id
+            })
+            .map(|entry| entry.block_id.as_str())
+    }
+
+    /// Drops closed forwards and keeps the cursor on the row it was on.
+    pub(super) fn remove_closed(&mut self, closed: &[String]) {
+        let above = self
+            .forwards
+            .iter()
+            .take(self.selected)
+            .filter(|entry| closed.contains(&entry.block_id))
+            .count();
+        self.forwards
+            .retain(|entry| !closed.contains(&entry.block_id));
+        self.selected -= above;
+        self.clamp_selection();
+    }
+
     pub(super) fn selected_forward(&self) -> Option<&ForwardEntry> {
         self.forwards.get(self.selected)
     }
@@ -131,14 +155,21 @@ impl ForwardsView {
         self.active_forward_for_port(port).is_some()
     }
 
+    /// A list that failed to load arrives empty, so an empty list that comes
+    /// with an error leaves the previous one in place.
     pub(super) fn apply_loaded(
         &mut self,
         forwards: Vec<ForwardEntry>,
         ports: Vec<ListeningPort>,
         error: Option<String>,
     ) {
-        self.forwards = forwards;
-        self.ports = ports;
+        let failed = error.is_some();
+        if !failed || !forwards.is_empty() {
+            self.forwards = forwards;
+        }
+        if !failed || !ports.is_empty() {
+            self.ports = ports;
+        }
         self.error = error;
         self.loading = false;
         self.clamp_selection();
@@ -298,8 +329,8 @@ pub(super) async fn fetch_forwards_view(
     session_id: &str,
     block_id: Option<&str>,
     manager: &ForwardManager,
-) -> (Vec<ForwardEntry>, Vec<ListeningPort>, Option<String>) {
-    match tokio::time::timeout(
+) -> ForwardsList {
+    let (entries, ports, error) = match tokio::time::timeout(
         FORWARDS_FETCH_TIMEOUT,
         fetch_forwards_view_inner(server, server_name, session_id, block_id, manager),
     )
@@ -311,6 +342,11 @@ pub(super) async fn fetch_forwards_view(
             Vec::new(),
             Some("timed out loading forwards".to_owned()),
         ),
+    };
+    ForwardsList {
+        entries,
+        ports,
+        error,
     }
 }
 

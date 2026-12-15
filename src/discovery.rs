@@ -24,11 +24,13 @@ pub struct FanOutOutcome<T> {
     pub local_error: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct DiscoveryEvent<T> {
     pub slot: usize,
     pub outcome: ProbeOutcome<T>,
 }
 
+#[derive(Debug)]
 pub enum ProbeOutcome<T> {
     Connected {
         server: Server,
@@ -42,6 +44,33 @@ pub enum ProbeOutcome<T> {
         error: anyhow::Error,
     },
 }
+
+/// `anyhow::Error` has no equality of its own, so two failures are equal when
+/// they read the same.
+impl<T: PartialEq> PartialEq for ProbeOutcome<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Connected { server, value },
+                Self::Connected {
+                    server: other_server,
+                    value: other_value,
+                },
+            ) => server == other_server && value == other_value,
+            (Self::Skipped, Self::Skipped) => true,
+            (
+                Self::Failed { server, error },
+                Self::Failed {
+                    server: other_server,
+                    error: other_error,
+                },
+            ) => server == other_server && format!("{error:#}") == format!("{other_error:#}"),
+            _ => false,
+        }
+    }
+}
+
+impl<T: Eq> Eq for ProbeOutcome<T> {}
 
 impl<T> ProbeOutcome<T> {
     pub fn warning_message(&self) -> Option<String> {
@@ -161,10 +190,6 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
 
     pub fn pending_names(&self) -> Vec<String> {
         self.pending.iter().map(|(_, name)| name.clone()).collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.futures.is_empty()
     }
 
     pub async fn next(&mut self) -> Option<DiscoveryEvent<T>> {
@@ -371,7 +396,6 @@ mod tests {
             "discovery timed out",
             |_server, _ctrl, _deadline| async { Ok::<(), anyhow::Error>(()) },
         );
-        assert!(!required_missing.is_empty());
         assert_eq!(required_missing.pending_names(), vec!["local".to_owned()]);
         let event = required_missing.next().await.unwrap();
         assert_eq!(event.slot, 0);
@@ -380,7 +404,6 @@ mod tests {
             Some("local: server is not running")
         );
         assert!(required_missing.pending_names().is_empty());
-        assert!(required_missing.is_empty());
 
         let mut timed_out = DiscoveryStream::new(
             Vec::new(),

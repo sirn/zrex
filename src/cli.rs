@@ -75,8 +75,9 @@ Picker Controls (zrex pick):
   or OSC 7501 program status.
 
   Up/Down, Tab/Shift-Tab  Move selection
+  Left/Right              Switch tabs (windows, agents)
   Enter                   Attach to the selected target
-  Ctrl-G                  Toggle Agents view (sorted by attention priority)
+  Ctrl-G                  Switch tabs (agents sorts by attention priority)
   Ctrl-F                  Open Forwards view for the selected server/session
   Ctrl-V                  Toggle compact / tree layout
   Ctrl-N                  Create a new session
@@ -86,7 +87,7 @@ Picker Controls (zrex pick):
   Ctrl-U                  Clear the current input
   Ctrl-A / Ctrl-E         Move cursor to start or end of input (or Home/End)
   Alt-Left / Alt-Right    Move by word (also Ctrl-Left/Right, Alt-B/F)
-  Esc                     Leave prompt or Agents/Forwards view, or quit
+  Esc                     Leave prompt, agents/forwards view, or quit
   Ctrl-C, Ctrl-\\          Quit immediately (uses configured detach key)
 
 While Attached:

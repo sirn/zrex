@@ -162,7 +162,7 @@ impl TargetKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Target {
     pub(super) server_index: usize,
     pub(super) session_index: usize,
@@ -184,7 +184,7 @@ pub(super) struct Target {
     pub(super) session_id: String,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TargetLabel {
     pub(super) session_prefix: String,
     pub(super) index_prefix: String,
@@ -504,6 +504,17 @@ pub(super) fn label_or_id(label: &str, id: &str) -> String {
     } else {
         label
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_servers(names: &[&str]) -> Vec<crate::config::Server> {
+    names
+        .iter()
+        .map(|name| crate::config::Server {
+            name: (*name).to_owned(),
+            address: "http://127.0.0.1:1".parse().expect("test address"),
+        })
+        .collect()
 }
 
 #[cfg(test)]

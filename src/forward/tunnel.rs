@@ -316,8 +316,12 @@ impl ForwardManager {
             .any(|entry| entry.started.block_id == block_id && !entry.handle.is_finished())
     }
 
-    pub fn prune_finished(&mut self) {
-        self.entries.retain(|entry| !entry.handle.is_finished());
+    /// Drops the forwards that ended on their own and returns their blocks.
+    pub fn prune_finished(&mut self) -> Vec<String> {
+        self.entries
+            .extract_if(.., |entry| entry.handle.is_finished())
+            .map(|entry| entry.started.block_id)
+            .collect()
     }
 }
 
