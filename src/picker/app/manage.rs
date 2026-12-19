@@ -36,7 +36,7 @@ pub(super) fn reconcile_dialog_selection(app: &mut App, choices: &[ManageChoice]
         return;
     }
     let found = selected.position(choices);
-    selected.row.follow(found, choices.len(), "Row");
+    selected.row.follow(found, choices.len(), "row");
     if found.is_some() {
         return;
     }

@@ -162,7 +162,7 @@ impl App {
                     self.mode = Mode::Attach;
                     return;
                 }
-                server.follow(moved(server.index), self.servers.len(), "Server");
+                server.follow(moved(server.index), self.servers.len(), "server");
             }
             Mode::NewWindow { session, .. } => {
                 if self.sessions.is_empty() {
@@ -175,7 +175,7 @@ impl App {
                         choice.server_index == server_index && choice.session_id == old.session_id
                     })
                 });
-                session.follow(same, self.sessions.len(), "Session");
+                session.follow(same, self.sessions.len(), "session");
             }
             Mode::Rename {
                 anchor, selected, ..

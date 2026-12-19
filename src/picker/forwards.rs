@@ -138,6 +138,12 @@ impl ForwardsView {
             .and_then(|idx| self.ports.get(idx))
     }
 
+    pub(super) fn can_open_selected(&self) -> bool {
+        self.selected_forward()
+            .and_then(openable_listen_addr)
+            .is_some()
+    }
+
     pub(super) fn active_forward_for_port(&self, port: u16) -> Option<&ForwardEntry> {
         let suffix = format!(":{port}");
         self.forwards.iter().find(|fwd| {
@@ -243,11 +249,8 @@ impl ForwardsView {
                             open_browser: true,
                         })
                     }
-                } else if let Some(fwd) = self.selected_forward()
-                    && fwd.state == ForwardState::Active
-                    && fwd.flavor.is_dial()
-                    && let Some(listen_addr) = fwd.listen.as_deref()
-                    && is_tcp_listen_addr(listen_addr)
+                } else if let Some(listen_addr) =
+                    self.selected_forward().and_then(openable_listen_addr)
                 {
                     ForwardsKeyResult::Action(ForwardsAction::OpenForward {
                         listen_addr: listen_addr.to_owned(),
@@ -310,6 +313,13 @@ pub(super) fn parse_custom_spec(raw: &str) -> Result<ForwardSpec> {
         return parse_forward_spec(Direction::Remote, rest.trim());
     }
     parse_forward_spec(Direction::Local, trimmed)
+}
+
+fn openable_listen_addr(fwd: &ForwardEntry) -> Option<&str> {
+    (fwd.state == ForwardState::Active && fwd.flavor.is_dial())
+        .then_some(fwd.listen.as_deref())
+        .flatten()
+        .filter(|addr| is_tcp_listen_addr(addr))
 }
 
 fn is_tcp_listen_addr(addr: &str) -> bool {

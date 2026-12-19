@@ -24,27 +24,33 @@ pub(super) fn render(
     let Some(height) = listing.height else {
         return;
     };
-    let columns = usize::from(modal_width(area)).saturating_sub(4);
+    let columns = usize::from(modal_width(area)).saturating_sub(3);
     let picked = listing.selected.map(|index| &listing.choices[index]);
-    let (title, input, hints) = match &state.mode {
-        Mode::NewSession { server, input, .. } => (
-            "New session".to_owned(),
-            Some(("Name: ", input)),
-            confirm_hint(
-                server,
-                "create here",
-                "Enter create · Tab server · Esc cancel",
-            ),
-        ),
-        Mode::NewWindow { session, input, .. } => (
-            "New window".to_owned(),
-            Some(("Name: ", input)),
-            confirm_hint(
-                session,
-                "create here",
-                "Enter create · Tab session · Esc cancel",
-            ),
-        ),
+    let (title, input, hint) = match &state.mode {
+        Mode::NewSession { server, input, .. } => {
+            let items: &[(&str, &str)] = if state.servers.len() > 1 {
+                &[("enter", "create"), ("tab", "server"), ("esc", "cancel")]
+            } else {
+                &[("enter", "create"), ("esc", "cancel")]
+            };
+            (
+                "New session".to_owned(),
+                Some(("Name: ", input)),
+                dialog_hint(server, "create here", items),
+            )
+        }
+        Mode::NewWindow { session, input, .. } => {
+            let items: &[(&str, &str)] = if state.sessions.len() > 1 {
+                &[("enter", "create"), ("tab", "session"), ("esc", "cancel")]
+            } else {
+                &[("enter", "create"), ("esc", "cancel")]
+            };
+            (
+                "New window".to_owned(),
+                Some(("Name: ", input)),
+                dialog_hint(session, "create here", items),
+            )
+        }
         // Step two is its own dialog: the picked scope alone above the name
         // box, so the list cannot be mistaken for still being navigable.
         Mode::Rename {
@@ -57,31 +63,44 @@ pub(super) fn render(
             (
                 format!("Rename {scope}"),
                 Some(("Name: ", input)),
-                "Enter rename · Esc back".to_owned(),
+                DialogHint {
+                    prefix: None,
+                    items: vec![
+                        ("enter", "rename".to_owned()),
+                        ("^u", "clear".to_owned()),
+                        ("esc", "back".to_owned()),
+                    ],
+                },
             )
         }
         Mode::Rename {
             selected: cursor, ..
-        } => (
-            "Rename".to_owned(),
-            None,
-            confirm_hint(
-                &cursor.row,
-                "rename this one",
-                "Enter name · ↑↓ select · Esc cancel",
-            ),
-        ),
+        } => {
+            let items: &[(&str, &str)] = if listing.choices.len() > 1 {
+                &[("enter", "name"), ("↑↓", "select"), ("esc", "cancel")]
+            } else {
+                &[("enter", "name"), ("esc", "cancel")]
+            };
+            (
+                "Rename".to_owned(),
+                None,
+                dialog_hint(&cursor.row, "rename this one", items),
+            )
+        }
         Mode::Kill {
             selected: cursor, ..
-        } => (
-            "Kill".to_owned(),
-            None,
-            confirm_hint(
-                &cursor.row,
-                "kill this one",
-                "Enter kill · ↑↓ select · Esc cancel",
-            ),
-        ),
+        } => {
+            let items: &[(&str, &str)] = if listing.choices.len() > 1 {
+                &[("enter", "kill"), ("↑↓", "select"), ("esc", "cancel")]
+            } else {
+                &[("enter", "kill"), ("esc", "cancel")]
+            };
+            (
+                "Kill".to_owned(),
+                None,
+                dialog_hint(&cursor.row, "kill this one", items),
+            )
+        }
         Mode::Attach | Mode::Forwards(_) => return,
     };
     let lines = list_lines(listing, picked, columns, theme);
@@ -94,7 +113,7 @@ pub(super) fn render(
         listing.first,
         height,
         input,
-        &hints,
+        &hint,
     );
 }
 
@@ -150,11 +169,29 @@ fn list_lines(
     }
 }
 
-/// The `usual` hint, or the one that says why Enter needs another press.
-fn confirm_hint(cursor: &ListCursor, action: &str, usual: &str) -> String {
+struct DialogHint {
+    prefix: Option<String>,
+    items: Vec<(&'static str, String)>,
+}
+
+/// The `usual` hint items, or the warning that says why Enter needs another
+/// press.
+fn dialog_hint(cursor: &ListCursor, action: &str, usual: &[(&'static str, &str)]) -> DialogHint {
     match cursor.confirm_again {
-        Some(gone) => format!("{gone} gone · Enter again to {action} · Esc cancel"),
-        None => usual.to_owned(),
+        Some(gone) => DialogHint {
+            prefix: Some(format!("{gone} gone")),
+            items: vec![
+                ("enter", format!("again to {action}")),
+                ("esc", "cancel".to_owned()),
+            ],
+        },
+        None => DialogHint {
+            prefix: None,
+            items: usual
+                .iter()
+                .map(|&(key, label)| (key, label.to_owned()))
+                .collect(),
+        },
     }
 }
 
@@ -220,7 +257,7 @@ fn dialog(
     first: usize,
     body_height: u16,
     input: Option<(&str, &TextInput)>,
-    hints: &str,
+    hint: &DialogHint,
 ) {
     let height = body_height + dialog_chrome(input.is_some());
     // The listing can be from a larger terminal than this frame.
@@ -236,13 +273,15 @@ fn dialog(
         height,
     );
     f.render_widget(Clear, rect);
+    let border = theme.accent();
     let block = Block::bordered()
-        .border_style(theme.accent())
+        .border_style(border)
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(title.to_owned(), theme.heading()),
             Span::raw(" "),
-        ]));
+        ]))
+        .title_bottom(bottom_hint(hint, width, theme));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
 
@@ -261,24 +300,55 @@ fn dialog(
     );
     y += body_height;
 
+    let inset_x = inner.x + 1;
+    let inset_w = inner.width.saturating_sub(1);
     if let Some((prompt, text_input)) = input {
-        let available = usize::from(inner.width).saturating_sub(prompt.width());
-        let (displayed, offset) = text_input.visible(available);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(prompt.to_owned(), theme.muted()),
-                Span::raw(displayed),
-            ])),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-        let x = inner.x + u16::try_from(prompt.width() + offset).unwrap_or(u16::MAX);
-        f.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
-        y += 1;
+        y = divider(f, rect, y, border);
+        if inset_w > 0 {
+            let available = usize::from(inset_w).saturating_sub(prompt.width());
+            let (displayed, offset) = text_input.visible(available);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(prompt.to_owned(), theme.accent()),
+                    Span::raw(displayed),
+                ])),
+                Rect::new(inset_x, y, inset_w, 1),
+            );
+            let x = inset_x + u16::try_from(prompt.width() + offset).unwrap_or(u16::MAX);
+            f.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
+        }
     }
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(hints.to_owned(), theme.muted()))),
-        Rect::new(inner.x, y, inner.width, 1),
-    );
+}
+
+/// The hint, right-aligned in the bottom border so the box keeps its rows for
+/// the list and the name box.
+fn bottom_hint(hint: &DialogHint, width: u16, theme: &Theme) -> Line<'static> {
+    let items: Vec<(&str, &str)> = hint
+        .items
+        .iter()
+        .map(|(key, label)| (*key, label.as_str()))
+        .collect();
+    let prefix = hint.prefix.as_deref().map(|text| (text, theme.warning()));
+    // Keep the corners, a padding cell beside the text, and one border cell
+    // before the right corner the way the title keeps one after the left.
+    let available = usize::from(width).saturating_sub(5);
+    let mut line = rows::bindings_with_prefix(prefix, &items, available, theme);
+    line.spans.insert(0, Span::raw(" "));
+    line.spans.push(Span::raw(" "));
+    line.spans.push(Span::styled("─", theme.accent()));
+    super::over_border(line).right_aligned()
+}
+
+/// Draws the rule between the dialog's list and its name box and returns the
+/// row below it. The ends join the outer border so the dialog stays one frame.
+fn divider(f: &mut Frame, rect: Rect, y: u16, style: Style) -> u16 {
+    let line = Line::from(vec![
+        Span::styled("├", style),
+        Span::styled("─".repeat(usize::from(rect.width.saturating_sub(2))), style),
+        Span::styled("┤", style),
+    ]);
+    f.render_widget(Paragraph::new(line), Rect::new(rect.x, y, rect.width, 1));
+    y + 1
 }
 
 fn dim(f: &mut Frame, area: Rect) {

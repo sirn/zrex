@@ -175,7 +175,7 @@ pub(super) fn build_manage_tree_lines(choices: &[ManageChoice]) -> Vec<ManageTre
                     (ManageScope::Window(_), false) => "│  └─ ",
                     (ManageScope::Window(_), true) => "   └─ ",
                     (ManageScope::Block(_), false) => "│     └─ ",
-                    (ManageScope::Block(_), true) => "    └─ ",
+                    (ManageScope::Block(_), true) => "      └─ ",
                 };
                 lines.push(ManageTreeLine::Choice {
                     index: choice_idx,
@@ -467,9 +467,9 @@ mod tests {
         let mut state = App::new(targets.clone(), sessions.clone(), servers.clone());
         state.set_layout(PickerLayout::Tree);
 
-        // Header, filter box, and footer leave 5 list rows in a 12-row frame.
+        // Filter box and list border leave 5 list rows in a 10-row frame.
         // Total tree lines = 9.
-        let screen = render_text(&mut state, 80, 12).join("\n");
+        let screen = render_text(&mut state, 80, 10).join("\n");
         assert!(screen.contains("[local]"));
         assert!(screen.contains("1 zsh"));
         assert!(!screen.contains("[office]"));
@@ -481,7 +481,7 @@ mod tests {
                 vec![]
             );
         }
-        let rows = render_rows(&mut state, 80, 12);
+        let rows = render_rows(&mut state, 80, 10);
         let screen = row_texts(&rows).join("\n");
         assert!(screen.contains("[office]"));
         assert!(screen.contains("└─ api"));
@@ -501,7 +501,7 @@ mod tests {
                 vec![]
             );
         }
-        let rows = render_rows(&mut state, 80, 12);
+        let rows = render_rows(&mut state, 80, 10);
         let screen = row_texts(&rows).join("\n");
         assert!(screen.contains("[local]"));
         assert!(screen.contains("├─ work"));
@@ -527,7 +527,7 @@ mod tests {
         let compact = row_texts(&rows).join("\n");
         // The dialog groups sessions under their host whatever the list layout
         // behind it is doing; only the background list follows the layout toggle.
-        assert!(compact.contains("  [local]"));
+        assert!(compact.contains("│ [local]"));
         assert!(row_selected(&rows, "├─ work"));
         assert!(compact.contains("[local] work / 1 zsh"));
 
@@ -537,12 +537,12 @@ mod tests {
         );
         let rows = render_rows(&mut state, 140, 16);
         let plain = row_texts(&rows).join("\n");
-        assert!(plain.contains("  [local]"));
-        assert!(plain.contains("  ├─ work"));
+        assert!(plain.contains("│ [local]"));
+        assert!(plain.contains("│ ├─ work"));
         assert!(row_selected(&rows, "├─ work"));
-        assert!(plain.contains("  └─ infra"));
-        assert!(plain.contains("  [office]"));
-        assert!(plain.contains("  └─ api"));
+        assert!(plain.contains("│ └─ infra"));
+        assert!(plain.contains("│ [office]"));
+        assert!(plain.contains("│ └─ api"));
         // Tree rows drop the flat "[host] session /" prefix.
         assert!(!plain.contains("[local] work /"));
 
@@ -560,12 +560,12 @@ mod tests {
         );
         let rows = render_rows(&mut state, 100, 16);
         let plain = row_texts(&rows).join("\n");
-        assert!(plain.contains("  [local]"));
-        assert!(plain.contains("  ├─ Session  work"));
-        assert!(plain.contains("  │  └─ Window   2 dev"));
-        assert!(plain.contains("  │     └─ Block    2.1 editor"));
+        assert!(plain.contains("│ [local]"));
+        assert!(plain.contains("│ ├─ Session  work"));
+        assert!(plain.contains("│ │  └─ Window   2 dev"));
+        assert!(plain.contains("│ │     └─ Block    2.1 editor"));
         assert!(row_selected(&rows, "└─ Block    2.1 editor"));
-        assert!(plain.contains("  └─ Session  idle"));
+        assert!(plain.contains("│ └─ Session  idle"));
 
         // Details on Kill rows are right-aligned flush against the dialog's right border.
         for detail in ["(2 windows, 3 blocks)", "(2 blocks)", "(no windows)"] {
@@ -598,11 +598,33 @@ mod tests {
         );
         let rows = render_rows(&mut state, 100, 16);
         let rename = row_texts(&rows).join("\n");
-        assert!(rename.contains("  [local]"));
-        assert!(rename.contains("  ├─ Session  work"));
-        assert!(rename.contains("  │  └─ Window   2 dev"));
-        assert!(rename.contains("  │     └─ Block    2.1 editor"));
+        assert!(rename.contains("│ [local]"));
+        assert!(rename.contains("│ ├─ Session  work"));
+        assert!(rename.contains("│ │  └─ Window   2 dev"));
+        assert!(rename.contains("│ │     └─ Block    2.1 editor"));
         assert!(row_selected(&rows, "└─ Block    2.1 editor"));
-        assert!(rename.contains("  └─ Session  idle"));
+        assert!(rename.contains("│ └─ Session  idle"));
+    }
+
+    #[test]
+    fn single_session_block_connector_aligns_under_window_in_manage_tree() {
+        let (targets, sessions, servers) = split_fixture();
+        let sessions = vec![sessions[0].clone()];
+        let mut state = App::new(targets, sessions, servers);
+        state.set_layout(PickerLayout::Tree);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            vec![]
+        );
+        let rows = render_rows(&mut state, 100, 16);
+        let plain = row_texts(&rows).join("\n");
+        assert!(plain.contains("│ [local]"), "{plain}");
+        assert!(plain.contains("│ └─ Session  work"), "{plain}");
+        assert!(plain.contains("│    └─ Window   2 dev"), "{plain}");
+        assert!(plain.contains("│       └─ Block    2.1 editor"), "{plain}");
     }
 }

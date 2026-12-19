@@ -1,3 +1,4 @@
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -64,26 +65,52 @@ pub(super) fn hint(text: &str, theme: &Theme) -> Line<'static> {
     Line::styled(text.to_owned(), theme.muted())
 }
 
-/// Dialogs hold their rows two columns off the box border; the list sits flush.
+/// Dialogs hold their rows one column off the box border, on the title's
+/// column; the list sits flush.
 pub(super) fn inset(mut line: Line<'static>) -> Line<'static> {
-    line.spans.insert(0, Span::raw("  "));
+    line.spans.insert(0, Span::raw(" "));
     line
 }
+
+/// Separator between two hint items. The line is lowercase and spaced so the
+/// keys do not read as more output than the labels beside them.
+const SEPARATOR: &str = " · ";
 
 /// `(key, description)` pairs joined into a single dim footer line. Items
 /// that do not fit are dropped whole, because a hint cut mid-word reads as a
 /// different key than it is.
 pub(super) fn bindings(items: &[(&str, &str)], width: usize, theme: &Theme) -> Line<'static> {
-    let mut parts = Vec::with_capacity(items.len() * 2);
+    bindings_with_prefix(None, items, width, theme)
+}
+
+pub(super) fn bindings_with_prefix(
+    prefix: Option<(&str, Style)>,
+    items: &[(&str, &str)],
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut parts = Vec::with_capacity(items.len() * 4 + usize::from(prefix.is_some()));
     let mut used = 0;
+    if let Some((text, style)) = prefix {
+        let prefix_w = text.width();
+        if prefix_w > width {
+            return Line::from(parts);
+        }
+        parts.push(Span::styled(text.to_owned(), style));
+        used += prefix_w;
+    }
     for (key, label) in items {
-        let separator = if parts.is_empty() { 0 } else { 2 };
+        let separator = if parts.is_empty() {
+            0
+        } else {
+            SEPARATOR.width()
+        };
         let need = key.width() + 1 + label.width() + separator;
         if used + need > width {
             break;
         }
         if separator > 0 {
-            parts.push(Span::styled("  ", theme.muted()));
+            parts.push(Span::styled(SEPARATOR, theme.muted()));
         }
         parts.push(Span::styled((*key).to_owned(), theme.key()));
         parts.push(Span::raw(" "));

@@ -1494,7 +1494,7 @@ mod tests {
         let rows = render_rows(&mut state, 80, 14);
         let new_screen = row_texts(&rows).join("\n");
         assert!(new_screen.contains("New session"));
-        assert!(new_screen.contains("  [local]"));
+        assert!(new_screen.contains("│ [local]"));
         assert!(new_screen.contains("dev"));
         assert!(row_selected(&rows, "[local]"));
 
@@ -1548,7 +1548,7 @@ mod tests {
         );
         let screen = render_text(&mut state, 100, 18).join("\n");
         assert!(screen.contains("[local]"), "{screen}");
-        assert!(screen.contains("Enter name"), "{screen}");
+        assert!(screen.contains("enter name"), "{screen}");
         assert!(!screen.contains("Name:"), "{screen}");
         // Esc leaves the list without renaming anything.
         assert_eq!(
@@ -1581,7 +1581,9 @@ mod tests {
         let screen = render_text(&mut state, 100, 18).join("\n");
         assert!(screen.contains("Rename window"), "{screen}");
         assert!(screen.contains("Name: dev"), "{screen}");
-        assert!(screen.contains("Esc back"), "{screen}");
+        // Step two is a single scope above the name box.
+        let dialog_hint_text = "enter rename · ^u clear · esc back";
+        assert!(screen.contains(dialog_hint_text), "{screen}");
         // The list is gone, so the arrows cannot move the scope under the name.
         assert_eq!(
             send_key(&mut state, KeyCode::Up, KeyModifiers::NONE),
@@ -1655,9 +1657,9 @@ mod tests {
         let rows = render_text(&mut state, 100, 14);
         let screen = rows.join("\n");
         assert!(
-            rows[0].ends_with("kill"),
-            "expected the header to mark kill mode: {:?}",
-            rows[0]
+            rows[3].contains("kill"),
+            "expected the list border to mark kill mode: {:?}",
+            rows[3]
         );
         assert!(screen.contains("(2 windows, 3 blocks)"));
         assert!(screen.contains("(2 blocks)"));
@@ -1736,13 +1738,13 @@ mod tests {
         let cases = [
             (
                 'k',
-                "Enter kill · ↑↓ select · Esc cancel",
-                "Row gone · Enter again to kill this one · Esc cancel",
+                "enter kill · ↑↓ select · esc cancel",
+                "row gone · enter again to kill this one · esc cancel",
             ),
             (
                 'r',
-                "Enter name · ↑↓ select · Esc cancel",
-                "Row gone · Enter again to rename this one · Esc cancel",
+                "enter name · ↑↓ select · esc cancel",
+                "row gone · enter again to rename this one · esc cancel",
             ),
         ];
         for (key, usual, closed) in cases {
@@ -1761,8 +1763,8 @@ mod tests {
                 assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
 
                 remove_block(&mut state, "block:2");
-                // 60 columns is the narrowest frame that holds both lines whole.
-                for width in [100, 80, 60] {
+                // 61 columns is the narrowest frame that holds both lines whole.
+                for width in [100, 80, 61] {
                     assert_eq!(footer(&mut state, width), (false, true), "Ctrl-{key}");
                 }
 
@@ -1777,13 +1779,13 @@ mod tests {
         let cases = [
             (
                 'n',
-                "Enter create · Tab server · Esc cancel",
-                "Server gone · Enter again to create here · Esc cancel",
+                "enter create · tab server · esc cancel",
+                "server gone · enter again to create here · esc cancel",
             ),
             (
                 't',
-                "Enter create · Tab session · Esc cancel",
-                "Session gone · Enter again to create here · Esc cancel",
+                "enter create · tab session · esc cancel",
+                "session gone · enter again to create here · esc cancel",
             ),
         ];
         for (key, usual, closed) in cases {
@@ -1802,8 +1804,8 @@ mod tests {
             sessions.pop();
             servers.pop();
             state.apply_server_update(targets, sessions, servers, None, false);
-            // 60 columns is the narrowest frame that holds both lines whole.
-            for width in [100, 80, 60] {
+            // 61 columns is the narrowest frame that holds both lines whole.
+            for width in [100, 80, 61] {
                 assert_eq!(footer(&mut state, width), (false, true), "Ctrl-{key}");
             }
 
@@ -1811,7 +1813,12 @@ mod tests {
                 send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
                 vec![]
             );
-            assert_eq!(footer(&mut state, 100), (true, false), "Ctrl-{key}");
+            let screen = render_text(&mut state, 100, 18).join("\n");
+            assert!(
+                screen.contains("enter create · esc cancel"),
+                "Ctrl-{key}: {screen}"
+            );
+            assert!(!screen.contains(closed), "Ctrl-{key}: {screen}");
         }
     }
 
@@ -1820,8 +1827,8 @@ mod tests {
         // Only the session closes in the second case, so its server must not
         // be reported as closed.
         let cases = [
-            ('n', 't', "Server gone", "Enter create · Tab session"),
-            ('t', 'n', "Session gone", "Enter create · Tab server"),
+            ('n', 't', "server gone", "enter create · esc cancel"),
+            ('t', 'n', "session gone", "enter create · tab server"),
         ];
         for (from, to, closed, usual) in cases {
             let (mut targets, mut sessions, mut servers) = sample_fixture();
@@ -1836,8 +1843,8 @@ mod tests {
             state.apply_server_update(targets, sessions, servers, None, false);
             send_key(&mut state, KeyCode::Char(to), KeyModifiers::CONTROL);
 
-            let closed = format!("{closed} · Enter again to create here · Esc cancel");
-            for width in [100, 80, 60] {
+            let closed = format!("{closed} · enter again to create here · esc cancel");
+            for width in [100, 80, 61] {
                 let screen = render_text(&mut state, width, 18).join("\n");
                 assert!(screen.contains(&closed), "Ctrl-{to} at {width}: {screen}");
             }
@@ -1859,25 +1866,25 @@ mod tests {
             let twice = format!("Press Enter twice to {verb} the selection");
             let text = screen(&mut state);
             assert!(
-                text.contains(&once) && text.contains("Enter confirm"),
+                text.contains(&once) && text.contains("enter confirm"),
                 "{text}"
             );
 
             remove_block(&mut state, "block:2");
             let text = screen(&mut state);
             assert!(
-                !text.contains(&once) && !text.contains("Enter confirm"),
+                !text.contains(&once) && !text.contains("enter confirm"),
                 "{text}"
             );
             assert!(
-                text.contains(&twice) && text.contains("Enter twice confirm"),
+                text.contains(&twice) && text.contains("enter twice confirm"),
                 "{text}"
             );
 
             send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
             let text = screen(&mut state);
             assert!(
-                text.contains(&once) && text.contains("Enter confirm"),
+                text.contains(&once) && text.contains("enter confirm"),
                 "{text}"
             );
         }
@@ -1891,8 +1898,8 @@ mod tests {
             servers.pop();
             state.apply_server_update(targets, sessions, servers, None, false);
             let text = screen(&mut state);
-            assert!(!text.contains("Enter confirm"), "Ctrl-{key}: {text}");
-            assert!(text.contains("Enter twice confirm"), "Ctrl-{key}: {text}");
+            assert!(!text.contains("enter confirm"), "Ctrl-{key}: {text}");
+            assert!(text.contains("enter twice confirm"), "Ctrl-{key}: {text}");
         }
     }
 
@@ -1919,14 +1926,16 @@ mod tests {
         assert!(text.contains(hint), "{text}");
     }
 
-    /// At 80x8 the body has three rows, and no dialog fits in them.
+    /// At 23x2 the frame keeps one row for the list, and no dialog fits in it.
     #[test]
     fn dialog_keys_wait_while_the_frame_has_no_room_for_the_dialog() {
         for key in ['k', 'r', 'n', 't'] {
             let mut state = app_fixture();
             send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
-            let text = render_text(&mut state, 80, 8).join("\n");
-            assert!(!text.contains("· Esc cancel"), "Ctrl-{key}: {text}");
+            let text = render_text(&mut state, 23, 2).join("\n");
+            assert!(!text.contains("enter kill"), "Ctrl-{key}: {text}");
+            assert!(!text.contains("enter name"), "Ctrl-{key}: {text}");
+            assert!(!text.contains("enter create"), "Ctrl-{key}: {text}");
             for code in [
                 KeyCode::Enter,
                 KeyCode::Down,
@@ -1966,13 +1975,13 @@ mod tests {
 
             let mut state = app_fixture();
             send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
-            render_text(&mut state, 80, 8);
+            render_text(&mut state, 23, 2);
             send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
             let text = render_text(&mut state, 80, 30).join("\n");
             assert!(text.contains("Filter:"), "Esc closes Ctrl-{key}: {text}");
 
             send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
-            render_text(&mut state, 80, 8);
+            render_text(&mut state, 23, 2);
             assert_eq!(
                 send_key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
                 vec![Effect::Quit]
@@ -1981,23 +1990,24 @@ mod tests {
     }
 
     /// Only Esc acts on a dialog that the frame has no room for, so nothing on
-    /// the frame may offer Enter.
+    /// the frame may offer Enter. A bare frame has no rows left for the create
+    /// dialogs' name box, so they are the ones not drawn there.
     #[test]
     fn a_hidden_dialog_does_not_offer_enter() {
-        for key in ['k', 'r', 'n', 't'] {
+        for key in ['n', 't'] {
             let mut state = app_fixture();
             send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
-            let text = render_text(&mut state, 80, 8);
+            let text = render_text(&mut state, 80, 5);
             assert!(
                 text.iter().all(|row| !row.contains("Enter")),
                 "Ctrl-{key}: {text:#?}"
             );
             assert!(
-                text.iter().any(|row| row.contains("│Filter:")),
+                !text.iter().any(|row| row.contains("New ")),
                 "Ctrl-{key}: {text:#?}"
             );
             assert!(
-                text.iter().any(|row| row.trim() == "Esc cancel"),
+                text.iter().any(|row| row.trim() == "esc cancel"),
                 "Ctrl-{key}: {text:#?}"
             );
         }
@@ -2362,8 +2372,8 @@ mod tests {
 
         // The tab bar lists both tabs.
         let rows = render_text(&mut state, 100, 12);
-        assert!(rows[0].contains("windows"));
-        assert!(rows[0].contains("agents"));
+        assert!(rows[3].contains("Windows"));
+        assert!(rows[3].contains("Agents"));
 
         // Ctrl-A still moves cursor to start of query instead of toggling Agents.
         type_text(&mut state, "claude");
@@ -2494,7 +2504,7 @@ mod tests {
 
         let rows = render_text(&mut state, 80, 12);
         assert!(rows.iter().any(|line| line.contains("No active agents")));
-        assert!(rows[0].contains("agents"));
+        assert!(rows[3].contains("Agents"));
 
         // Manage (rename) from Agents view returns to Agents view after Esc and refresh.
         let (targets, sessions, servers) = agents_fixture();
@@ -2700,5 +2710,82 @@ mod tests {
             vec![]
         );
         assert!(matches!(state.mode, Mode::Attach));
+    }
+
+    #[test]
+    fn rename_scope_step_supports_s_w_b_shortcuts_and_step_two_types_them() {
+        let (targets, sessions, servers) = split_fixture();
+        let mut state = App::new(targets, sessions, servers);
+        send_key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        send_key(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // 'w' selects Window, 's' selects Session, 'b' selects Block in step 1.
+        send_key(&mut state, KeyCode::Char('w'), KeyModifiers::NONE);
+        let listing = state.prepare(Rect::new(0, 0, 100, 18)).expect("listing");
+        let dialog = listing.dialog.expect("dialog");
+        assert!(matches!(
+            dialog.choices[dialog.selected.expect("selected")]
+                .target
+                .scope,
+            ManageScope::Window(_)
+        ));
+
+        send_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE);
+        let listing = state.prepare(Rect::new(0, 0, 100, 18)).expect("listing");
+        let dialog = listing.dialog.expect("dialog");
+        assert_eq!(
+            dialog.choices[dialog.selected.expect("selected")]
+                .target
+                .scope,
+            ManageScope::Session
+        );
+
+        send_key(&mut state, KeyCode::Char('b'), KeyModifiers::NONE);
+        let listing = state.prepare(Rect::new(0, 0, 100, 18)).expect("listing");
+        let dialog = listing.dialog.expect("dialog");
+        assert!(matches!(
+            dialog.choices[dialog.selected.expect("selected")]
+                .target
+                .scope,
+            ManageScope::Block(_)
+        ));
+
+        // Step 2 treats s/w/b as literal text.
+        send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        send_key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_text(&mut state, "swb");
+        let Mode::Rename {
+            input: Some(input), ..
+        } = &state.mode
+        else {
+            panic!("expected rename step two");
+        };
+        assert_eq!(input.text(), "swb");
+    }
+
+    #[test]
+    fn empty_filter_match_shows_clear_hint_for_current_tab() {
+        let (targets, sessions, servers) = agents_fixture();
+        let mut state = App::new(targets, sessions, servers);
+
+        type_text(&mut state, "zzzz-no-match");
+        let text = render_text(&mut state, 80, 12).join("\n");
+        assert!(
+            text.contains("No matching windows — press Ctrl-U to clear filter"),
+            "{text}"
+        );
+
+        // Switching to agents keeps the query and updates the tab noun.
+        send_key(&mut state, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let text = render_text(&mut state, 80, 12).join("\n");
+        assert!(
+            text.contains("No matching agents — press Ctrl-U to clear filter"),
+            "{text}"
+        );
+
+        // Ctrl-U clears the query and restores matching rows.
+        send_key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let text = render_text(&mut state, 80, 12).join("\n");
+        assert!(!text.contains("No matching"), "{text}");
     }
 }

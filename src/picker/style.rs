@@ -2,6 +2,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::model::{ProgramState, Target};
 use crate::forward::tunnel::{ForwardEntry, ForwardState};
+use crate::session::ListeningPort;
 use crate::text::{clean_one_line, prefix_to_columns, truncate_to_columns};
 
 const RIGHT_COLUMN_GAP: usize = 2;
@@ -55,7 +56,7 @@ pub(super) fn styled_forward_row(
         }
     }
     let direction = if entry.ssh_agent {
-        "agent"
+        "ssh-agent"
     } else if entry.flavor.is_dial() {
         "-L"
     } else {
@@ -72,6 +73,197 @@ pub(super) fn styled_forward_row(
         ForwardState::Orphaned => StyleRole::Status(ProgramState::Error),
     };
     push_truncated_span(&mut spans, role, &text, remaining, None);
+    spans
+}
+
+pub(super) fn styled_forwards_tab_row(entry: &ForwardEntry, columns: usize) -> Vec<StyledSpan> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let indent = "  ";
+    if columns <= indent.width() {
+        return vec![StyledSpan {
+            role: StyleRole::Separator,
+            text: prefix_to_columns(indent, columns),
+            search_offset: None,
+        }];
+    }
+    let mut spans = vec![StyledSpan {
+        role: StyleRole::Separator,
+        text: indent.to_owned(),
+        search_offset: None,
+    }];
+    let dir = if entry.ssh_agent {
+        "ssh-agent"
+    } else if entry.flavor.is_dial() {
+        "-L"
+    } else {
+        "-R"
+    };
+    let dir_tag = format!("{dir:<9}  ");
+    let after_indent = columns - indent.width();
+    if after_indent <= dir_tag.width() {
+        push_truncated_span(&mut spans, StyleRole::Title, &dir_tag, after_indent, None);
+        return spans;
+    }
+    spans.push(StyledSpan {
+        role: StyleRole::Title,
+        text: dir_tag.clone(),
+        search_offset: None,
+    });
+
+    let fixed_w = indent.width() + dir_tag.width();
+    let listen = entry.listen.as_deref().unwrap_or("-");
+    let connect = entry.connect.as_deref().unwrap_or("-");
+    let arrow = " -> ";
+    let endpoint_w = listen.width() + arrow.width() + connect.width();
+
+    let mut status_parts = vec![
+        entry.state.as_str().to_owned(),
+        format!(
+            "{} {}",
+            entry.connections,
+            if entry.connections == 1 {
+                "conn"
+            } else {
+                "conns"
+            }
+        ),
+    ];
+    if entry.owned_locally {
+        status_parts.push("local".to_owned());
+    }
+    let status_text = status_parts.join(" · ");
+    let status_role = match entry.state {
+        ForwardState::Active => StyleRole::Status(ProgramState::Done),
+        ForwardState::Away => StyleRole::Status(ProgramState::Blocked),
+        ForwardState::Orphaned => StyleRole::Status(ProgramState::Error),
+    };
+    let right = RightColumn::plan(
+        &status_text,
+        status_role,
+        columns,
+        fixed_w,
+        fixed_w + endpoint_w,
+        12,
+        8,
+    );
+    let left_budget = left_column_budget(columns, fixed_w, right.as_ref());
+    let rendered_left = if endpoint_w <= left_budget {
+        spans.push(StyledSpan {
+            role: StyleRole::Label,
+            text: listen.to_owned(),
+            search_offset: None,
+        });
+        spans.push(StyledSpan {
+            role: StyleRole::Separator,
+            text: arrow.to_owned(),
+            search_offset: None,
+        });
+        spans.push(StyledSpan {
+            role: StyleRole::Label,
+            text: connect.to_owned(),
+            search_offset: None,
+        });
+        fixed_w + endpoint_w
+    } else {
+        let combined = format!("{listen}{arrow}{connect}");
+        fixed_w + push_truncated_span(&mut spans, StyleRole::Label, &combined, left_budget, None)
+    };
+    if let Some(right) = right {
+        right.push(&mut spans, columns, rendered_left);
+    }
+    spans
+}
+
+pub(super) fn styled_port_row(
+    port: &ListeningPort,
+    forwarded: bool,
+    columns: usize,
+) -> Vec<StyledSpan> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let indent = "  ";
+    if columns <= indent.width() {
+        return vec![StyledSpan {
+            role: StyleRole::Separator,
+            text: prefix_to_columns(indent, columns),
+            search_offset: None,
+        }];
+    }
+    let mut spans = vec![StyledSpan {
+        role: StyleRole::Separator,
+        text: indent.to_owned(),
+        search_offset: None,
+    }];
+    let port_text = format!(":{:<5}", port.port);
+    let after_indent = columns - indent.width();
+    if after_indent <= port_text.width() {
+        push_truncated_span(&mut spans, StyleRole::Label, &port_text, after_indent, None);
+        return spans;
+    }
+    let fixed_w = indent.width() + port_text.width();
+    spans.push(StyledSpan {
+        role: StyleRole::Label,
+        text: port_text,
+        search_offset: None,
+    });
+
+    let addr_text = format!("  {}", port.address);
+    let label = port.process_label.as_deref().filter(|s| !s.is_empty());
+    let sep = " — ";
+    let full_left_w =
+        fixed_w + addr_text.width() + label.map_or(0, |text| sep.width() + text.width());
+
+    let right = forwarded
+        .then(|| {
+            RightColumn::plan(
+                "forwarded",
+                StyleRole::Status(ProgramState::Done),
+                columns,
+                fixed_w,
+                full_left_w,
+                12,
+                8,
+            )
+        })
+        .flatten();
+
+    let left_budget = left_column_budget(columns, fixed_w, right.as_ref());
+    let mut used = 0;
+    if addr_text.width() <= left_budget {
+        spans.push(StyledSpan {
+            role: StyleRole::Title,
+            text: addr_text.clone(),
+            search_offset: None,
+        });
+        used += addr_text.width();
+        if let Some(label) = label {
+            let rem = left_budget.saturating_sub(used);
+            if rem > sep.width() {
+                spans.push(StyledSpan {
+                    role: StyleRole::Separator,
+                    text: sep.to_owned(),
+                    search_offset: None,
+                });
+                used += sep.width();
+                used += push_truncated_span(
+                    &mut spans,
+                    StyleRole::Title,
+                    label,
+                    rem - sep.width(),
+                    None,
+                );
+            }
+        }
+    } else {
+        used += push_truncated_span(&mut spans, StyleRole::Title, &addr_text, left_budget, None);
+    }
+
+    if let Some(right) = right {
+        right.push(&mut spans, columns, fixed_w + used);
+    }
     spans
 }
 
@@ -653,6 +845,61 @@ mod tests {
             );
         }
         assert_eq!(sample_target("你好世界", "", "").row(4), "你…");
+    }
+
+    #[test]
+    fn styled_forwards_tab_and_port_rows_respect_column_bounds() {
+        let entry = ForwardEntry {
+            server: Some("local".to_owned()),
+            session_id: "session:1".to_owned(),
+            session_label: "work".to_owned(),
+            block_id: "block:1".to_owned(),
+            state: ForwardState::Active,
+            flavor: crate::session::TunnelFlavor::Dial,
+            ssh_agent: false,
+            client: None,
+            listen: Some("127.0.0.1:8080".to_owned()),
+            connect: Some("localhost:3000".to_owned()),
+            connections: 2,
+            owned_locally: true,
+        };
+        for columns in 0..=60 {
+            let spans = styled_forwards_tab_row(&entry, columns);
+            let width: usize = spans.iter().map(|span| span.text.width()).sum();
+            assert!(
+                width <= columns,
+                "forward row exceeded {columns} columns (width {width}): {spans:?}"
+            );
+        }
+        let full_fwd: String = styled_forwards_tab_row(&entry, 80)
+            .into_iter()
+            .map(|span| span.text)
+            .collect();
+        assert!(full_fwd.contains("-L"), "{full_fwd}");
+        assert!(full_fwd.contains("active · 2 conns · local"), "{full_fwd}");
+
+        let port = ListeningPort {
+            port: 3000,
+            address: "127.0.0.1".to_owned(),
+            protocol: "tcp".to_owned(),
+            pid: Some(42),
+            process_label: Some("测试服务".to_owned()),
+        };
+        for columns in 0..=60 {
+            let spans = styled_port_row(&port, true, columns);
+            let width: usize = spans.iter().map(|span| span.text.width()).sum();
+            assert!(
+                width <= columns,
+                "port row exceeded {columns} columns (width {width}): {spans:?}"
+            );
+        }
+        let full_port: String = styled_port_row(&port, true, 60)
+            .into_iter()
+            .map(|span| span.text)
+            .collect();
+        assert!(full_port.contains(":3000"), "{full_port}");
+        assert!(full_port.contains("测试服务"), "{full_port}");
+        assert!(full_port.ends_with("forwarded"), "{full_port}");
     }
 
     #[test]

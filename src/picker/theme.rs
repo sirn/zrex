@@ -65,7 +65,7 @@ impl Theme {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().add_modifier(Modifier::BOLD)
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         }
     }
 
@@ -84,7 +84,7 @@ impl Theme {
         if self.color {
             Style::default().bg(Color::DarkGray)
         } else {
-            Style::default().add_modifier(Modifier::BOLD)
+            Style::default().add_modifier(Modifier::REVERSED)
         }
     }
 
@@ -125,5 +125,39 @@ impl Theme {
         } else {
             Style::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_color_theme_uses_modifiers_without_ansi_colors() {
+        let theme = Theme { color: false };
+        let styles = [
+            theme.heading(),
+            theme.accent(),
+            theme.tab_active(),
+            theme.tab_inactive(),
+            theme.selected_row(),
+            theme.warning(),
+            theme.muted(),
+            theme.key(),
+            theme.error(),
+            theme.border(true),
+            theme.border(false),
+        ];
+        for style in styles {
+            assert_eq!(style.fg, None);
+            assert_eq!(style.bg, None);
+        }
+        assert!(theme.tab_active().add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            theme
+                .selected_row()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 }
