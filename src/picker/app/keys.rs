@@ -270,6 +270,9 @@ pub(super) fn update_key(app: &mut App, key: KeyEvent, effects: &mut Vec<Effect>
                 step_choice(selected, &choices, true);
                 true
             }
+            _ if input.is_none() && handle_scope_shortcut(code, modifiers, selected, &choices) => {
+                true
+            }
             _ => {
                 let edited = input.as_mut().is_some_and(|input| {
                     input.handle_key(code, modifiers) != EditOutcome::Unhandled
@@ -294,37 +297,6 @@ pub(super) fn update_key(app: &mut App, key: KeyEvent, effects: &mut Vec<Effect>
                 push_kill(selected, &choices, effects);
                 true
             }
-            (KeyCode::Char('s' | 'S'), mods) if mods.difference(KeyModifiers::SHIFT).is_empty() => {
-                // From a session to the next one, and from inside one to the
-                // first.
-                let start = match selected.target.scope {
-                    ManageScope::Session => selected.position(&choices).map_or(0, |at| at + 1),
-                    _ => 0,
-                };
-                let is_session = |&at: &usize| choices[at].target.scope == ManageScope::Session;
-                if let Some(index) = (start..choices.len()).chain(0..start).find(is_session) {
-                    selected.move_to(&choices, index);
-                }
-                true
-            }
-            (KeyCode::Char('w' | 'W'), mods) if mods.difference(KeyModifiers::SHIFT).is_empty() => {
-                if let Some(index) = choices
-                    .iter()
-                    .position(|c| matches!(c.target.scope, ManageScope::Window(_)))
-                {
-                    selected.move_to(&choices, index);
-                }
-                true
-            }
-            (KeyCode::Char('b' | 'B'), mods) if mods.difference(KeyModifiers::SHIFT).is_empty() => {
-                if let Some(index) = choices
-                    .iter()
-                    .position(|c| matches!(c.target.scope, ManageScope::Block(_)))
-                {
-                    selected.move_to(&choices, index);
-                }
-                true
-            }
             (KeyCode::Up | KeyCode::BackTab, _) if choices.len() > 1 => {
                 step_choice(selected, &choices, false);
                 true
@@ -333,6 +305,7 @@ pub(super) fn update_key(app: &mut App, key: KeyEvent, effects: &mut Vec<Effect>
                 step_choice(selected, &choices, true);
                 true
             }
+            _ if handle_scope_shortcut(code, modifiers, selected, &choices) => true,
             _ => dismissed,
         },
         Mode::Forwards(view) => {
@@ -343,6 +316,51 @@ pub(super) fn update_key(app: &mut App, key: KeyEvent, effects: &mut Vec<Effect>
             }
             true
         }
+    }
+}
+
+/// Jumps the scope tree cursor to Session (`s`), Window (`w`), or Block (`b`).
+fn handle_scope_shortcut(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    selected: &mut ManageCursor,
+    choices: &[ManageChoice],
+) -> bool {
+    if !modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        return false;
+    }
+    match code {
+        KeyCode::Char('s' | 'S') => {
+            // From a session to the next one, and from inside one to the first.
+            let start = match selected.target.scope {
+                ManageScope::Session => selected.position(choices).map_or(0, |at| at + 1),
+                _ => 0,
+            };
+            let is_session = |&at: &usize| choices[at].target.scope == ManageScope::Session;
+            if let Some(index) = (start..choices.len()).chain(0..start).find(is_session) {
+                selected.move_to(choices, index);
+            }
+            true
+        }
+        KeyCode::Char('w' | 'W') => {
+            if let Some(index) = choices
+                .iter()
+                .position(|c| matches!(c.target.scope, ManageScope::Window(_)))
+            {
+                selected.move_to(choices, index);
+            }
+            true
+        }
+        KeyCode::Char('b' | 'B') => {
+            if let Some(index) = choices
+                .iter()
+                .position(|c| matches!(c.target.scope, ManageScope::Block(_)))
+            {
+                selected.move_to(choices, index);
+            }
+            true
+        }
+        _ => false,
     }
 }
 

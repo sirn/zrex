@@ -26,7 +26,8 @@ pub(super) struct Listing {
     pub(super) selected_row: Option<usize>,
     /// The line drawn instead of the list when it has no rows to show.
     pub(super) hint: Option<String>,
-    /// The status row's text, when the frame has one.
+    /// The notification text, drawn as a popover over the list when there is
+    /// one.
     pub(super) status: Option<(String, StatusKind)>,
     /// Set while a dialog is open.
     pub(super) dialog: Option<DialogListing>,
@@ -93,7 +94,7 @@ pub(super) enum ForwardsLine {
 impl Listing {
     pub(super) fn of(app: &App, area: Rect) -> Option<Self> {
         let status = status_line(app);
-        let layout = layout(area, status.is_some())?;
+        let layout = layout(area)?;
         let matches = ranked_matches(app);
         // Forwards are host-level facts: they only make sense next to the windows
         // tab, and a filtered list is about the windows that matched.
@@ -124,8 +125,19 @@ impl Listing {
         // A list that is not drawn keeps its origin, so scrolling stays sticky
         // across a short frame, a hint in place of the rows, or a visit to the
         // forwards tab.
-        let hint = list_hint(app);
-        let hidden = visible == 0 || hint.is_some() || matches!(app.mode, Mode::Forwards(_));
+        // Keep scroll origin sticky only when the list itself is absent, not
+        // when a filter query stops matching (which resets the origin to 0).
+        let list_missing = list_hint(app);
+        let hidden =
+            visible == 0 || list_missing.is_some() || matches!(app.mode, Mode::Forwards(_));
+        let hint = list_missing.or_else(|| {
+            (matches.is_empty() && !app.attach_input.text().is_empty()).then(|| {
+                format!(
+                    "No matching {} — press Ctrl-U to clear filter",
+                    app.view.label()
+                )
+            })
+        });
         let first = if hidden {
             app.attach_first
         } else {
@@ -559,9 +571,10 @@ fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
 /// scope being renamed.
 pub(super) const FIXED_DIALOG_ROWS: usize = 1;
 
-/// Rows around a dialog's list: two borders, the hint line, and the name box.
+/// Rows around a dialog's list: two borders, and the name box under its own
+/// divider when there is one. The hint lives in the bottom border.
 pub(super) fn dialog_chrome(has_input: bool) -> u16 {
-    2 + u16::from(has_input) + 1
+    2 + 2 * u16::from(has_input)
 }
 
 /// Rows of list a dialog over `area` shows, or `None` when it does not fit.
@@ -582,7 +595,7 @@ fn forwards_listing(view: &ForwardsView, visible: usize) -> ForwardsListing {
             first: view.first,
         };
     }
-    let mut entries = vec![ForwardsLine::Header("Active Forwards")];
+    let mut entries = vec![ForwardsLine::Header("Active forwards")];
     if view.forwards.is_empty() {
         entries.push(ForwardsLine::Empty("No active forwards"));
     } else {
@@ -593,7 +606,7 @@ fn forwards_listing(view: &ForwardsView, visible: usize) -> ForwardsListing {
             });
         }
     }
-    entries.push(ForwardsLine::Header("Listening Ports"));
+    entries.push(ForwardsLine::Header("Listening ports"));
     if view.block_id.is_none() {
         entries.push(ForwardsLine::Empty("No terminal selected"));
     } else if view.ports.is_empty() {
@@ -668,45 +681,38 @@ fn scroll_first(first: usize, selected: usize, visible: usize) -> usize {
 
 pub(super) struct FrameLayout {
     pub(super) framed: bool,
-    pub(super) header: Option<Rect>,
     pub(super) filter: Option<Rect>,
     pub(super) body: Rect,
-    pub(super) status: Option<Rect>,
-    pub(super) footer: Rect,
+    /// The hint line of a bare frame. A framed list carries its hint in the
+    /// bottom border instead.
+    pub(super) footer: Option<Rect>,
 }
 
-pub(super) fn layout(area: Rect, has_status: bool) -> Option<FrameLayout> {
+pub(super) fn layout(area: Rect) -> Option<FrameLayout> {
     if area.width < 8 || area.height < 2 {
         return None;
     }
-    // Below this size the frame keeps only the list and the footer so the
-    // picker still shows something instead of an empty screen.
+    // Below this size the frame drops the filter box and the list border so
+    // the picker still shows something instead of an empty screen.
     let framed = area.height >= 8 && area.width >= 24;
-    let show_status = framed && has_status;
     let mut constraints = Vec::new();
     if framed {
-        constraints.push(Constraint::Length(1));
         constraints.push(Constraint::Length(3));
     }
     constraints.push(Constraint::Min(1));
-    if show_status {
+    if !framed {
         constraints.push(Constraint::Length(1));
     }
-    constraints.push(Constraint::Length(1));
     let rects = Layout::vertical(constraints).split(area);
     let mut areas = rects.iter().copied();
     let mut next = || areas.next().expect("one area per constraint");
-    let header = framed.then(&mut next);
     let filter = framed.then(&mut next);
     let body = next();
-    let status = show_status.then(&mut next);
-    let footer = next();
+    let footer = (!framed).then(&mut next);
     Some(FrameLayout {
         framed,
-        header,
         filter,
         body,
-        status,
         footer,
     })
 }
@@ -728,7 +734,7 @@ mod tests {
     use crate::session::ListeningPort;
 
     /// Framed, with room for seven rows inside the list border.
-    const SEVEN_ROWS: Rect = Rect::new(0, 0, 100, 14);
+    const SEVEN_ROWS: Rect = Rect::new(0, 0, 100, 12);
 
     fn long_targets(name: &str) -> Vec<Target> {
         (0..20)
@@ -748,8 +754,8 @@ mod tests {
         assert_eq!(send_key(app, code, modifiers), vec![]);
     }
 
-    /// At 80x14 the kill dialog shows six rows of its tree, and the New Window
-    /// dialog five.
+    /// At 80x14 the kill dialog shows seven rows of its tree, and the New
+    /// Window dialog five.
     #[test]
     fn a_dialog_with_one_host_keeps_its_cursor_on_screen() {
         let servers = test_servers(&["local"]);
@@ -856,7 +862,7 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut app = App::new(Vec::new(), Vec::new(), test_servers(&names));
         press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
-        // Five servers fit between the borders, above the name box and hints.
+        // Five servers fit between the borders, above the name box.
         assert_eq!(dialog_origin(&mut app, SEVEN_ROWS), 0);
         for _ in 0..12 {
             press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -893,8 +899,8 @@ mod tests {
         for _ in 0..7 {
             press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         }
-        // Six rows fit, and the selection is on row 9.
-        assert_eq!(dialog_origin(&mut app, SEVEN_ROWS), 4);
+        // Seven rows fit, and the selection is on row 9.
+        assert_eq!(dialog_origin(&mut app, SEVEN_ROWS), 3);
         assert!(row_selected(&render_rows(&mut app, 100, 14), "job07"));
 
         // An origin past the last heading is pulled back to it.
@@ -939,9 +945,10 @@ mod tests {
         assert_eq!(forwards_origin(&mut app, SEVEN_ROWS), 9);
         assert!(row_selected(&render_rows(&mut app, 100, 14), ":5011"));
 
-        // A status line leaves the list border and nothing inside it.
+        // A notification leaves the list its rows, so the short list scrolls
+        // to the selected port instead of going blank.
         app.set_busy("Refreshing forwards…");
-        assert_eq!(forwards_origin(&mut app, Rect::new(0, 0, 100, 8)), 9);
+        assert_eq!(forwards_origin(&mut app, Rect::new(0, 0, 100, 8)), 12);
         app.clear_busy();
         // Everything fits, so the origin returns to the top.
         assert_eq!(forwards_origin(&mut app, Rect::new(0, 0, 100, 40)), 0);
@@ -988,18 +995,18 @@ mod tests {
     }
 
     #[test]
-    fn the_origin_is_kept_while_the_list_has_no_room_to_draw() {
+    fn a_notification_leaves_the_list_its_rows() {
         let (targets, sessions, servers) = sample_fixture();
         let mut app = App::new(targets, sessions, servers);
         app.attach_first = 1;
-        // Eight rows with a status line leave the list border and nothing inside.
         app.set_feedback(Feedback {
             text: "Killing…".to_owned(),
             is_error: false,
         });
         let listing = app.prepare(Rect::new(0, 0, 100, 8)).expect("listing");
-        assert_eq!(listing.layout.body.height, 2);
-        assert_eq!((listing.first, app.attach_first), (1, 1));
+        assert_eq!(listing.layout.body.height, 5);
+        // The selected row is drawn, so the stored origin is clamped back.
+        assert_eq!((listing.first, app.attach_first), (0, 0));
     }
 
     #[test]
@@ -1008,8 +1015,8 @@ mod tests {
         assert_eq!(origin(&mut app, SEVEN_ROWS), 0);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(origin(&mut app, SEVEN_ROWS), 20 - 7);
-        // Four more rows appear, so the stored origin would run past the end.
-        assert_eq!(origin(&mut app, Rect::new(0, 0, 100, 18)), 20 - 11);
+        // More rows appear, so the stored origin would run past the end.
+        assert_eq!(origin(&mut app, Rect::new(0, 0, 100, 18)), 20 - 13);
     }
 
     #[test]
@@ -1045,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn every_source_of_status_text_reserves_a_row() {
+    fn every_source_of_status_text_has_a_notification() {
         let sources: [fn(&mut App); 6] = [
             |app| app.set_busy("Starting forward…"),
             |app| {
@@ -1069,65 +1076,56 @@ mod tests {
             |app| app.loading.push("office".to_owned()),
             |app| app.refreshing = true,
         ];
-        let has_row = |app: &mut App| {
+        let has_notification = |app: &mut App| {
             let listing = app.prepare(SEVEN_ROWS).expect("listing");
-            listing.layout.status.is_some()
+            listing.status.is_some()
         };
         let (targets, sessions, servers) = sample_fixture();
         let mut app = App::new(targets, sessions, servers);
-        assert!(!has_row(&mut app));
+        assert!(!has_notification(&mut app));
         for (index, set) in sources.iter().enumerate() {
             let (targets, sessions, servers) = sample_fixture();
             let mut app = App::new(targets, sessions, servers);
             set(&mut app);
-            assert!(has_row(&mut app), "source {index} reserved no status row");
+            assert!(
+                has_notification(&mut app),
+                "source {index} produced no notification"
+            );
         }
     }
 
     #[test]
     fn layout_matches_the_current_cutoffs() {
-        let framed = layout(Rect::new(0, 0, 24, 8), false).expect("framed");
+        let framed = layout(Rect::new(0, 0, 24, 8)).expect("framed");
         assert!(framed.framed);
-        assert!(framed.header.is_some() && framed.filter.is_some());
-        assert_eq!(framed.body.height, 3);
+        assert!(framed.filter.is_some());
+        assert_eq!(framed.body.height, 5);
 
-        let bare = layout(Rect::new(0, 0, 23, 8), false).expect("bare");
+        let bare = layout(Rect::new(0, 0, 23, 8)).expect("bare");
         assert!(!bare.framed);
-        assert!(bare.header.is_none() && bare.filter.is_none());
+        assert!(bare.filter.is_none());
         assert_eq!(bare.body.height, 7);
 
-        assert!(layout(Rect::new(0, 0, 8, 1), false).is_none());
-    }
-
-    #[test]
-    fn status_only_takes_a_row_when_the_frame_is_drawn() {
-        let framed = layout(Rect::new(0, 0, 24, 8), true).expect("framed");
-        assert_eq!(framed.body.height, 2);
-        assert!(framed.status.is_some());
-
-        let bare = layout(Rect::new(0, 0, 23, 8), true).expect("bare");
-        assert_eq!(bare.body.height, 7);
-        assert!(bare.status.is_none());
+        assert!(layout(Rect::new(0, 0, 8, 1)).is_none());
     }
 
     #[test]
     fn layout_assigns_every_row_in_order() {
-        let l = layout(Rect::new(0, 0, 30, 10), true).expect("framed");
-        assert_eq!(l.header, Some(Rect::new(0, 0, 30, 1)));
-        assert_eq!(l.filter, Some(Rect::new(0, 1, 30, 3)));
-        assert_eq!(l.body, Rect::new(0, 4, 30, 4));
-        assert_eq!(l.status, Some(Rect::new(0, 8, 30, 1)));
-        assert_eq!(l.footer, Rect::new(0, 9, 30, 1));
+        let l = layout(Rect::new(0, 0, 30, 10)).expect("framed");
+        assert_eq!(l.filter, Some(Rect::new(0, 0, 30, 3)));
+        assert_eq!(l.body, Rect::new(0, 3, 30, 7));
+        assert_eq!(l.footer, None);
 
-        let bare = layout(Rect::new(0, 0, 23, 8), false).expect("bare");
+        let bare = layout(Rect::new(0, 0, 23, 8)).expect("bare");
+        assert_eq!(bare.filter, None);
         assert_eq!(bare.body, Rect::new(0, 0, 23, 7));
-        assert_eq!(bare.footer, Rect::new(0, 7, 23, 1));
+        assert_eq!(bare.footer, Some(Rect::new(0, 7, 23, 1)));
     }
 
     #[test]
     fn layout_stops_at_the_smallest_size_it_can_draw() {
-        assert!(layout(Rect::new(0, 0, 24, 7), false).is_some_and(|l| !l.framed));
-        assert!(layout(Rect::new(0, 0, 7, 2), false).is_none());
-        assert!(layout(Rect::new(0, 0, 8, 2), false).is_some());
+        assert!(layout(Rect::new(0, 0, 24, 7)).is_some_and(|l| !l.framed));
+        assert!(layout(Rect::new(0, 0, 7, 2)).is_none());
+        assert!(layout(Rect::new(0, 0, 8, 2)).is_some());
     }
 }

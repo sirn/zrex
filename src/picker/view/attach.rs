@@ -1,10 +1,10 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use super::super::app::{App, AttachView};
+use super::super::app::App;
 use super::super::listing::{Listing, is_nested};
 use super::super::style::{
     StyleRole, StyledSpan, styled_forward_row, styled_server_row, styled_tree_session_row,
@@ -13,13 +13,27 @@ use super::super::theme::Theme;
 use super::super::tree::TreeLine;
 use super::rows;
 
-pub(super) fn render(f: &mut Frame, area: Rect, app: &App, listing: &Listing, theme: &Theme) {
-    let block = Block::bordered()
-        .border_style(theme.border(true))
-        .title(Line::from(Span::styled(
-            format!(" {} ", tab_title(app.view)),
-            theme.heading(),
-        )));
+pub(super) fn render(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    listing: &Listing,
+    focused: bool,
+    theme: &Theme,
+) {
+    let dialog_hidden = listing
+        .dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.height.is_none());
+    let block = super::list_block(
+        area,
+        app,
+        listing.dialog.as_ref(),
+        dialog_hidden,
+        None,
+        focused,
+        theme,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height == 0 || inner.width < 5 {
@@ -33,7 +47,7 @@ pub(super) fn render(f: &mut Frame, area: Rect, app: &App, listing: &Listing, th
 
 /// Borderless fallback for terminals too small for the framed layout.
 pub(super) fn render_bare(f: &mut Frame, area: Rect, app: &App, listing: &Listing, theme: &Theme) {
-    if area.height == 0 || area.width < 6 {
+    if area.height == 0 || area.width < 5 {
         return;
     }
     let columns = usize::from(area.width);
@@ -117,13 +131,4 @@ fn build(
         });
     }
     rendered
-}
-
-/// Tab labels are lowercase for the bar, so the list title capitalizes the
-/// first letter instead of repeating the list of names.
-fn tab_title(view: AttachView) -> String {
-    let label = view.label();
-    let mut title: String = label.chars().take(1).flat_map(char::to_uppercase).collect();
-    title.push_str(&label[1..]);
-    title
 }
