@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::forward::spec::{
@@ -16,7 +18,7 @@ use crate::forward::spec::{
 use crate::rex::bytes::{self, BytesStream, relay_io};
 use crate::rex::control::{Control, Events, PendingCall, parse_data_ticket};
 use crate::rex::proto::{self, ApiError};
-use crate::rex::{BlockRef, ServerAddress, random_conn_ref};
+use crate::rex::{BlockRef, CONNECT_TIME, ServerAddress, random_conn_ref};
 use crate::session::{self, BlockRecord, ClientRecord, TunnelFlavor, TunnelInfo};
 
 const TUNNEL_CREATOR: &str = "com.superlogical.tunnel";
@@ -27,6 +29,8 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_REASON: &str = "data provider canceled";
 const MAX_PENDING_DIALS: usize = 128;
+const MAX_CONCURRENT_RELAYS: usize = 256;
+const CMD_QUEUE_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardState {
@@ -107,17 +111,61 @@ pub async fn list_server_forwards(
         }
         Err(err) => return Err(err),
     };
+    list_server_forwards_for_sessions(ctrl, &sessions, server_name, session_filter).await
+}
 
-    let mut entries = Vec::new();
+pub async fn list_server_forwards_for_sessions(
+    ctrl: &mut Control,
+    sessions: &[Value],
+    server_name: Option<&str>,
+    session_filter: Option<&str>,
+) -> Result<Vec<ForwardEntry>> {
+    let mut pending_blocks = Vec::new();
     for s in sessions {
         if let Some(filter) = session_filter
-            && !session::matches(&s, filter)
+            && !session::matches(s, filter)
         {
             continue;
         }
-        let session_id = session::id_of(&s);
-        let session_label = session::label_of(&s).to_owned();
-        let blocks = session::list_blocks(ctrl, &session_id).await?;
+        let session_id = session::id_of(s);
+        let session_label = session::label_of(s).to_owned();
+        let call = session::start_list_blocks(ctrl, &session_id)?;
+        pending_blocks.push((session_id, session_label, call));
+    }
+
+    let resolved_blocks = join_all(pending_blocks.into_iter().map(
+        |(session_id, session_label, call)| async move {
+            let reply = call.finish().await?;
+            let blocks: Vec<BlockRecord> = session::parse_block_records(&reply)
+                .into_iter()
+                .filter(|block| block.creator_name.as_deref() == Some(TUNNEL_CREATOR))
+                .collect();
+            Ok::<_, anyhow::Error>((session_id, session_label, blocks))
+        },
+    ))
+    .await;
+
+    let mut session_blocks = Vec::new();
+    for item in resolved_blocks {
+        let (session_id, session_label, blocks) = item?;
+        if !blocks.is_empty() {
+            session_blocks.push((session_id, session_label, blocks));
+        }
+    }
+
+    finish_server_forwards_from_blocks(ctrl, server_name, session_blocks).await
+}
+
+pub(crate) async fn finish_server_forwards_from_blocks(
+    ctrl: &mut Control,
+    server_name: Option<&str>,
+    session_blocks: Vec<(String, String, Vec<BlockRecord>)>,
+) -> Result<Vec<ForwardEntry>> {
+    let mut pending_clients = Vec::new();
+    let mut pending_infos = Vec::new();
+    let mut filtered_sessions = Vec::new();
+
+    for (session_id, session_label, blocks) in session_blocks {
         let tunnel_blocks: Vec<BlockRecord> = blocks
             .into_iter()
             .filter(|block| block.creator_name.as_deref() == Some(TUNNEL_CREATOR))
@@ -125,26 +173,71 @@ pub async fn list_server_forwards(
         if tunnel_blocks.is_empty() {
             continue;
         }
+        let clients_call = session::start_list_clients(ctrl, &session_id)?;
+        pending_clients.push((session_id.clone(), clients_call));
+        let mut info_indices = Vec::with_capacity(tunnel_blocks.len());
+        for block in &tunnel_blocks {
+            let call =
+                session::start_tunnel_info(ctrl, BlockRef::new(&session_id, &block.block_id))?;
+            info_indices.push(pending_infos.len());
+            pending_infos.push(call);
+        }
+        filtered_sessions.push((session_id, session_label, tunnel_blocks, info_indices));
+    }
 
-        let client_records = session::list_clients(ctrl, &session_id).await?;
-        let clients: HashMap<&str, &ClientRecord> = client_records
-            .iter()
-            .map(|rec| (rec.client_id.as_str(), rec))
-            .collect();
+    if filtered_sessions.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        for block in tunnel_blocks {
-            let info = match session::tunnel_info(ctrl, BlockRef::new(&session_id, &block.block_id))
-                .await
-            {
-                Ok(info) => info,
+    let (client_results, info_results) = tokio::join!(
+        join_all(
+            pending_clients
+                .into_iter()
+                .map(|(session_id, call)| async move {
+                    let reply = call.finish().await?;
+                    Ok::<_, anyhow::Error>((session_id, session::parse_client_records(&reply)))
+                })
+        ),
+        join_all(pending_infos.into_iter().map(|call| async move {
+            match call.finish().await {
+                Ok(reply) => Ok(Some(session::parse_tunnel_info(&reply)?)),
                 Err(err)
                     if err
                         .downcast_ref::<ApiError>()
                         .is_some_and(ApiError::is_missing_target) =>
                 {
-                    continue;
+                    Ok(None)
                 }
-                Err(err) => return Err(err),
+                Err(err) => Err(err),
+            }
+        })),
+    );
+
+    let mut clients_by_session: HashMap<String, Vec<ClientRecord>> = HashMap::new();
+    for res in client_results {
+        let (session_id, records) = res?;
+        clients_by_session.insert(session_id, records);
+    }
+
+    let mut infos: Vec<Option<TunnelInfo>> = Vec::with_capacity(info_results.len());
+    for res in info_results {
+        infos.push(res?);
+    }
+
+    let mut entries = Vec::new();
+    for (session_id, session_label, tunnel_blocks, info_indices) in filtered_sessions {
+        let client_records = clients_by_session
+            .get(&session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let clients: HashMap<&str, &ClientRecord> = client_records
+            .iter()
+            .map(|rec| (rec.client_id.as_str(), rec))
+            .collect();
+
+        for (block, info_idx) in tunnel_blocks.into_iter().zip(info_indices) {
+            let Some(info) = infos[info_idx].take() else {
+                continue;
             };
 
             let owner_client = block
@@ -197,16 +290,56 @@ pub async fn list_server_forwards(
     Ok(entries)
 }
 
-struct ManagedForward {
-    #[allow(dead_code)]
-    server_name: String,
-    started: StartedForward,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+enum TunnelCmd {
+    Add {
+        request: ForwardRequest,
+        reply: oneshot::Sender<Result<StartedForward>>,
+    },
+    Remove {
+        block_id: String,
+        reply: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+#[derive(Default)]
+struct ManagerShared {
+    live_blocks: HashSet<String>,
+    closed_blocks: Vec<String>,
+}
+
+impl ManagerShared {
+    fn mark_closed(&mut self, block_id: String, changed: &Notify) {
+        if self.live_blocks.remove(&block_id) {
+            self.closed_blocks.push(block_id);
+            changed.notify_one();
+        }
+    }
+
+    fn mark_all_closed(&mut self, block_ids: impl IntoIterator<Item = String>, changed: &Notify) {
+        let mut any = false;
+        for block_id in block_ids {
+            if self.live_blocks.remove(&block_id) {
+                self.closed_blocks.push(block_id);
+                any = true;
+            }
+        }
+        if any {
+            changed.notify_one();
+        }
+    }
+}
+
+struct SessionRunner {
+    cmd_tx: mpsc::Sender<TunnelCmd>,
     handle: JoinHandle<()>,
 }
 
 pub struct ForwardManager {
-    entries: Vec<ManagedForward>,
+    runners: HashMap<(ServerAddress, String), SessionRunner>,
+    block_to_session: HashMap<String, (ServerAddress, String)>,
+    shared: Arc<Mutex<ManagerShared>>,
+    changed: Arc<Notify>,
 }
 
 impl Default for ForwardManager {
@@ -218,17 +351,57 @@ impl Default for ForwardManager {
 impl ForwardManager {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            runners: HashMap::new(),
+            block_to_session: HashMap::new(),
+            shared: Arc::new(Mutex::new(ManagerShared::default())),
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn changed_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.changed)
+    }
+
+    fn reap_finished_runners(&mut self) {
+        self.runners
+            .retain(|_, runner| !runner.handle.is_finished());
+        let live: HashSet<String> = self.shared.lock().unwrap().live_blocks.clone();
+        self.block_to_session
+            .retain(|block_id, key| live.contains(block_id) && self.runners.contains_key(key));
     }
 
     pub async fn start(
         &mut self,
-        server_name: String,
+        _server_name: String,
         server: ServerAddress,
         session_id: String,
         request: ForwardRequest,
     ) -> Result<StartedForward> {
+        self.reap_finished_runners();
+        let key = (server.clone(), session_id.clone());
+
+        if let Some(runner) = self.runners.get(&key) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if runner
+                .cmd_tx
+                .send(TunnelCmd::Add {
+                    request: request.clone(),
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && let Ok(result) = reply_rx.await
+            {
+                let started = result?;
+                self.block_to_session.insert(started.block_id.clone(), key);
+                return Ok(started);
+            }
+            // Runner exited between check and send; remove and start a fresh one.
+            if let Some(stale) = self.runners.remove(&key) {
+                stale.handle.abort();
+            }
+        }
+
         let (mut ctrl, events) = Control::connect(&server, None).await?;
         session::attach(&mut ctrl, &session_id).await?;
 
@@ -236,10 +409,17 @@ impl ForwardManager {
         let active = start_single_forward(&mut ctrl, &session_id, &request, &dial_tx).await?;
         let started = active.started.clone();
 
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.live_blocks.insert(started.block_id.clone());
+        }
+
         let mut active_blocks = HashMap::new();
         active_blocks.insert(started.block_id.clone(), active);
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAPACITY);
+        let shared = Arc::clone(&self.shared);
+        let changed = Arc::clone(&self.changed);
         let handle = tokio::spawn(async move {
             let _ = run_tunnel_loop(
                 server,
@@ -247,86 +427,99 @@ impl ForwardManager {
                 ctrl,
                 events,
                 active_blocks,
+                dial_tx,
                 dial_rx,
-                shutdown_rx,
+                cmd_rx,
+                Some((shared, changed)),
                 false,
             )
             .await;
         });
 
-        self.entries.push(ManagedForward {
-            server_name,
-            started: started.clone(),
-            shutdown_tx: Some(shutdown_tx),
-            handle,
-        });
+        self.runners
+            .insert(key.clone(), SessionRunner { cmd_tx, handle });
+        self.block_to_session.insert(started.block_id.clone(), key);
+        self.changed.notify_one();
 
         Ok(started)
     }
 
     pub async fn stop(&mut self, block_id: &str) -> Result<()> {
-        let Some(pos) = self
-            .entries
-            .iter()
-            .position(|entry| entry.started.block_id == block_id)
-        else {
+        let Some(key) = self.block_to_session.remove(block_id) else {
             return Ok(());
         };
-        let mut entry = self.entries.remove(pos);
-        if let Some(tx) = entry.shutdown_tx.take() {
-            let _ = tx.send(());
+        let Some(runner) = self.runners.get(&key) else {
+            self.shared.lock().unwrap().live_blocks.remove(block_id);
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = runner
+            .cmd_tx
+            .send(TunnelCmd::Remove {
+                block_id: block_id.to_owned(),
+                reply: reply_tx,
+            })
+            .await;
+        let _ = tokio::time::timeout(STOP_TIMEOUT, reply_rx).await;
+        self.shared.lock().unwrap().live_blocks.remove(block_id);
+
+        let session_empty = !self.block_to_session.values().any(|k| k == &key);
+        if session_empty && let Some(mut runner) = self.runners.remove(&key) {
+            let _ = runner.cmd_tx.send(TunnelCmd::Shutdown).await;
+            if tokio::time::timeout(STOP_TIMEOUT, &mut runner.handle)
+                .await
+                .is_err()
+            {
+                runner.handle.abort();
+            }
         }
-        if tokio::time::timeout(STOP_TIMEOUT, &mut entry.handle)
-            .await
-            .is_err()
-        {
-            entry.handle.abort();
-        }
+        self.changed.notify_one();
         Ok(())
     }
 
     pub async fn shutdown_all(&mut self, timeout: Duration) {
-        let mut drained = std::mem::take(&mut self.entries);
-        for entry in &mut drained {
-            if let Some(tx) = entry.shutdown_tx.take() {
-                let _ = tx.send(());
-            }
+        self.block_to_session.clear();
+        let mut drained: Vec<SessionRunner> =
+            self.runners.drain().map(|(_, runner)| runner).collect();
+        for runner in &drained {
+            let _ = runner.cmd_tx.try_send(TunnelCmd::Shutdown);
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        for entry in &mut drained {
-            if tokio::time::timeout_at(deadline, &mut entry.handle)
+        for runner in &mut drained {
+            if tokio::time::timeout_at(deadline, &mut runner.handle)
                 .await
                 .is_err()
             {
-                entry.handle.abort();
+                runner.handle.abort();
             }
         }
+        self.shared.lock().unwrap().live_blocks.clear();
     }
 
     pub fn active_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| !entry.handle.is_finished())
-            .count()
+        self.shared.lock().unwrap().live_blocks.len()
     }
 
     pub fn is_owned(&self, block_id: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.started.block_id == block_id && !entry.handle.is_finished())
+        self.shared.lock().unwrap().live_blocks.contains(block_id)
+    }
+
+    pub fn has_pending_closed(&self) -> bool {
+        !self.shared.lock().unwrap().closed_blocks.is_empty()
     }
 
     /// Drops the forwards that ended on their own and returns their blocks.
     pub fn prune_finished(&mut self) -> Vec<String> {
-        self.entries
-            .extract_if(.., |entry| entry.handle.is_finished())
-            .map(|entry| entry.started.block_id)
-            .collect()
+        self.reap_finished_runners();
+        let mut st = self.shared.lock().unwrap();
+        std::mem::take(&mut st.closed_blocks)
     }
 }
 
 pub async fn run_foreground(
     server: ServerAddress,
+    mut ctrl: Control,
+    events: Events,
     session_id: String,
     requests: Vec<ForwardRequest>,
     verbose: bool,
@@ -336,7 +529,6 @@ pub async fn run_foreground(
         bail!("no forwards specified");
     }
 
-    let (mut ctrl, events) = Control::connect(&server, None).await?;
     session::attach(&mut ctrl, &session_id).await?;
 
     let (dial_tx, dial_rx) = mpsc::channel(MAX_PENDING_DIALS);
@@ -358,10 +550,10 @@ pub async fn run_foreground(
 
     on_ready(&started_list);
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAPACITY);
     let signal_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        let _ = shutdown_tx.send(());
+        let _ = cmd_tx.send(TunnelCmd::Shutdown).await;
     });
 
     let outcome = run_tunnel_loop(
@@ -370,8 +562,10 @@ pub async fn run_foreground(
         ctrl,
         events,
         active_blocks,
+        dial_tx,
         dial_rx,
-        shutdown_rx,
+        cmd_rx,
+        None,
         verbose,
     )
     .await;
@@ -535,21 +729,20 @@ async fn bind_local_listener(
             #[cfg(unix)]
             {
                 use std::io::ErrorKind;
-                use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+                use std::os::unix::fs::FileTypeExt;
 
                 let expanded = expand_local_unix_path(path)?;
-                if let Some(parent) = expanded.parent()
-                    && !parent.as_os_str().is_empty()
-                    && !parent.exists()
-                {
-                    std::fs::create_dir_all(parent).with_context(|| {
+                let parent = expanded
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                if !parent.exists() {
+                    crate::fs_util::ensure_private_dir(parent).with_context(|| {
                         format!(
                             "failed to create directory {} for Unix socket",
                             parent.display()
                         )
                     })?;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
 
                 if let Ok(meta) = std::fs::symlink_metadata(&expanded) {
@@ -584,16 +777,7 @@ async fn bind_local_listener(
                     }
                 }
 
-                let listener = tokio::net::UnixListener::bind(&expanded).with_context(|| {
-                    format!("failed to bind local Unix socket {}", expanded.display())
-                })?;
-                std::fs::set_permissions(&expanded, std::fs::Permissions::from_mode(0o600))
-                    .with_context(|| {
-                        format!(
-                            "failed to set permissions on Unix socket {}",
-                            expanded.display()
-                        )
-                    })?;
+                let listener = bind_unix_listener_atomic(&expanded)?;
                 let bound = expanded.display().to_string();
                 Ok((
                     LocalListener::Unix(LocalUnixListener {
@@ -612,28 +796,110 @@ async fn bind_local_listener(
     }
 }
 
+#[cfg(unix)]
+fn bind_unix_listener_atomic(expanded: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let parent = expanded
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    // Try staging inside a private 0o700 sibling dir so the socket is chmod 0o600
+    // before it is ever visible at `expanded` (eliminating the bind->chmod race).
+    let mut stage_dir = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".zx{}", crate::rex::random_hex(3)));
+        if candidate.join("s").as_os_str().len() >= 100 {
+            // Too long for sun_path on macOS (104 bytes); fall back to direct bind.
+            stage_dir = None;
+            break;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => {
+                stage_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                stage_dir = None;
+                break;
+            }
+        }
+    }
+
+    if let Some(dir) = stage_dir {
+        struct StageGuard {
+            dir: PathBuf,
+            socket: PathBuf,
+        }
+        impl Drop for StageGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.socket);
+                let _ = std::fs::remove_dir(&self.dir);
+            }
+        }
+        let socket = dir.join("s");
+        let guard = StageGuard { dir, socket };
+        let listener = tokio::net::UnixListener::bind(&guard.socket)
+            .with_context(|| format!("failed to bind local Unix socket {}", expanded.display()))?;
+        std::fs::set_permissions(&guard.socket, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "failed to set permissions on Unix socket {}",
+                    expanded.display()
+                )
+            })?;
+        std::fs::rename(&guard.socket, expanded).with_context(|| {
+            format!("failed to publish local Unix socket {}", expanded.display())
+        })?;
+        drop(guard);
+        return Ok(listener);
+    }
+
+    let listener = tokio::net::UnixListener::bind(expanded)
+        .with_context(|| format!("failed to bind local Unix socket {}", expanded.display()))?;
+    std::fs::set_permissions(expanded, std::fs::Permissions::from_mode(0o600)).with_context(
+        || {
+            format!(
+                "failed to set permissions on Unix socket {}",
+                expanded.display()
+            )
+        },
+    )?;
+    Ok(listener)
+}
+
 async fn dial_local(target: &LocalTarget) -> Result<LocalStream> {
     match target {
         LocalTarget::Tcp { host, port } => {
-            let stream = TcpStream::connect((host.as_str(), *port))
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to connect to local TCP target {}",
-                        format_host_port(host, *port)
-                    )
-                })?;
+            let display = format_host_port(host, *port);
+            let stream =
+                tokio::time::timeout(CONNECT_TIME, TcpStream::connect((host.as_str(), *port)))
+                    .await
+                    .map_err(|_| anyhow!("timed out connecting to local TCP target {display}"))?
+                    .with_context(|| format!("failed to connect to local TCP target {display}"))?;
             let _ = stream.set_nodelay(true);
             Ok(LocalStream::Tcp(stream))
         }
         LocalTarget::Unix { path } => {
             #[cfg(unix)]
             {
-                let stream = tokio::net::UnixStream::connect(path)
-                    .await
-                    .with_context(|| {
-                        format!("failed to connect to local Unix socket {}", path.display())
-                    })?;
+                let stream =
+                    tokio::time::timeout(CONNECT_TIME, tokio::net::UnixStream::connect(path))
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "timed out connecting to local Unix socket {}",
+                                path.display()
+                            )
+                        })?
+                        .with_context(|| {
+                            format!("failed to connect to local Unix socket {}", path.display())
+                        })?;
                 Ok(LocalStream::Unix(stream))
             }
             #[cfg(not(unix))]
@@ -880,6 +1146,7 @@ async fn try_takeover(
         .map(|rec| (rec.client_id.as_str(), rec))
         .collect();
 
+    let mut pending_infos = Vec::new();
     for block in tunnel_blocks {
         let owner_connected = block
             .owner
@@ -889,12 +1156,27 @@ async fn try_takeover(
         if owner_connected {
             continue;
         }
+        if let Ok(call) =
+            session::start_tunnel_info(ctrl, BlockRef::new(session_id, &block.block_id))
+        {
+            pending_infos.push((block, call));
+        }
+    }
 
-        let Ok(info) = session::tunnel_info(ctrl, BlockRef::new(session_id, &block.block_id)).await
-        else {
+    let resolved = join_all(pending_infos.into_iter().map(|(block, call)| async move {
+        let info = call
+            .finish()
+            .await
+            .ok()
+            .and_then(|reply| session::parse_tunnel_info(&reply).ok());
+        (block, info)
+    }))
+    .await;
+
+    for (block, info) in resolved {
+        let Some(info) = info else {
             continue;
         };
-
         let owner_id = info.last_owner.as_deref().or(block.owner.as_deref());
         let same_host = owner_id
             .and_then(|id| clients.get(id))
@@ -958,6 +1240,23 @@ fn tunnel_matches_request(info: &TunnelInfo, request: &ForwardRequest) -> bool {
     }
 }
 
+fn notify_closed(shared: &Option<(Arc<Mutex<ManagerShared>>, Arc<Notify>)>, block_id: String) {
+    if let Some((st, changed)) = shared {
+        st.lock().unwrap().mark_closed(block_id, changed);
+    }
+}
+
+fn notify_all_closed(
+    shared: &Option<(Arc<Mutex<ManagerShared>>, Arc<Notify>)>,
+    active_blocks: &HashMap<String, ActiveBlock>,
+) {
+    if let Some((st, changed)) = shared {
+        st.lock()
+            .unwrap()
+            .mark_all_closed(active_blocks.keys().cloned(), changed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tunnel_loop(
     server: ServerAddress,
@@ -965,13 +1264,16 @@ async fn run_tunnel_loop(
     mut ctrl: Control,
     mut events: Events,
     mut active_blocks: HashMap<String, ActiveBlock>,
+    dial_tx: mpsc::Sender<(String, LocalStream)>,
     mut dial_rx: mpsc::Receiver<(String, LocalStream)>,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    mut cmd_rx: mpsc::Receiver<TunnelCmd>,
+    shared: Option<(Arc<Mutex<ManagerShared>>, Arc<Notify>)>,
     verbose: bool,
 ) -> LoopOutcome {
     let mut reconnect_token = ctrl.reconnect_token.clone();
     let mut dial_rx_open = true;
     let mut relays: JoinSet<()> = JoinSet::new();
+    let relay_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_RELAYS));
 
     loop {
         while relays.try_join_next().is_some() {}
@@ -981,10 +1283,52 @@ async fn run_tunnel_loop(
         }
 
         tokio::select! {
-            _ = &mut shutdown_rx => {
-                relays.abort_all();
-                close_active_blocks(&mut ctrl, &session_id, &mut active_blocks).await;
-                return LoopOutcome::Shutdown;
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(TunnelCmd::Add { request, reply }) => {
+                        let res = start_single_forward(&mut ctrl, &session_id, &request, &dial_tx).await;
+                        match res {
+                            Ok(active) => {
+                                let started = active.started.clone();
+                                if let Some((st, _)) = &shared {
+                                    st.lock().unwrap().live_blocks.insert(started.block_id.clone());
+                                }
+                                active_blocks.insert(started.block_id.clone(), active);
+                                let _ = reply.send(Ok(started));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    Some(TunnelCmd::Remove { block_id, reply }) => {
+                        if let Some(mut removed) = active_blocks.remove(&block_id) {
+                            removed.stop_local();
+                            let _ = session::close_block(&mut ctrl, BlockRef::new(&session_id, &block_id)).await;
+                        }
+                        if let Some((st, changed)) = &shared {
+                            st.lock().unwrap().live_blocks.remove(&block_id);
+                            changed.notify_one();
+                        }
+                        let _ = reply.send(());
+                        if active_blocks.is_empty() {
+                            relays.abort_all();
+                            return LoopOutcome::AllBlocksClosed;
+                        }
+                    }
+                    Some(TunnelCmd::Shutdown) | None => {
+                        relays.abort_all();
+                        if let Some((st, changed)) = &shared {
+                            let mut guard = st.lock().unwrap();
+                            for id in active_blocks.keys() {
+                                guard.live_blocks.remove(id);
+                            }
+                            changed.notify_one();
+                        }
+                        close_active_blocks(&mut ctrl, &session_id, &mut active_blocks).await;
+                        return LoopOutcome::Shutdown;
+                    }
+                }
             }
             maybe_conn = dial_rx.recv(), if dial_rx_open => {
                 let Some((block_id, local_stream)) = maybe_conn else {
@@ -994,11 +1338,18 @@ async fn run_tunnel_loop(
                 if !active_blocks.contains_key(&block_id) {
                     continue;
                 }
+                let Ok(permit) = relay_permits.clone().try_acquire_owned() else {
+                    if verbose {
+                        eprintln!("forward: relay cap reached ({MAX_CONCURRENT_RELAYS}), dropping connection for {block_id}");
+                    }
+                    continue;
+                };
                 let data_ref_id = random_conn_ref();
                 match start_data_connect(&mut ctrl, &session_id, &block_id, &data_ref_id) {
                     Ok(pending_call) => {
                         let server_clone = server.clone();
                         relays.spawn(async move {
+                            let _permit = permit;
                             let ticket = match finish_data_ticket(pending_call).await {
                                 Ok(ticket) => ticket,
                                 Err(err) => {
@@ -1046,6 +1397,7 @@ async fn run_tunnel_loop(
                                     &mut ctrl,
                                     &active_blocks,
                                     &mut relays,
+                                    &relay_permits,
                                     &payload,
                                     verbose,
                                 );
@@ -1064,6 +1416,7 @@ async fn run_tunnel_loop(
                                     && let Some(mut removed) = active_blocks.remove(closed_id)
                                 {
                                     removed.stop_local();
+                                    notify_closed(&shared, closed_id.to_owned());
                                     if verbose {
                                         eprintln!("forward: block {closed_id} closed");
                                     }
@@ -1078,6 +1431,7 @@ async fn run_tunnel_loop(
                                     == Some(session_id.as_str()) =>
                             {
                                 relays.abort_all();
+                                notify_all_closed(&shared, &active_blocks);
                                 for block in active_blocks.values_mut() {
                                     block.stop_local();
                                 }
@@ -1099,7 +1453,8 @@ async fn run_tunnel_loop(
                             &session_id,
                             &mut reconnect_token,
                             &mut active_blocks,
-                            &mut shutdown_rx,
+                            &mut cmd_rx,
+                            &shared,
                             verbose,
                         )
                         .await
@@ -1113,6 +1468,13 @@ async fn run_tunnel_loop(
                             }
                             ReconnectOutcome::Shutdown => {
                                 relays.abort_all();
+                                if let Some((st, changed)) = &shared {
+                                    let mut guard = st.lock().unwrap();
+                                    for id in active_blocks.keys() {
+                                        guard.live_blocks.remove(id);
+                                    }
+                                    changed.notify_one();
+                                }
                                 for block in active_blocks.values_mut() {
                                     block.stop_local();
                                 }
@@ -1121,10 +1483,12 @@ async fn run_tunnel_loop(
                             }
                             ReconnectOutcome::AllBlocksClosed => {
                                 relays.abort_all();
+                                notify_all_closed(&shared, &active_blocks);
                                 return LoopOutcome::AllBlocksClosed;
                             }
                             ReconnectOutcome::SessionDestroyed => {
                                 relays.abort_all();
+                                notify_all_closed(&shared, &active_blocks);
                                 for block in active_blocks.values_mut() {
                                     block.stop_local();
                                 }
@@ -1139,34 +1503,36 @@ async fn run_tunnel_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_block_event(
     server: &ServerAddress,
     session_id: &str,
     ctrl: &mut Control,
     active_blocks: &HashMap<String, ActiveBlock>,
     relays: &mut JoinSet<()>,
+    relay_permits: &Arc<Semaphore>,
     payload: &Value,
     verbose: bool,
 ) {
-    if payload.get("creator_name").and_then(Value::as_str) != Some(TUNNEL_CREATOR) {
-        return;
-    }
-    if payload.get("name").and_then(Value::as_str) != Some("connection_requested") {
-        return;
-    }
-    let Some(block_id) = payload.get("block_id").and_then(Value::as_str) else {
+    let Ok(ev) = serde_json::from_value::<proto::TunnelConnectionEvent>(payload.clone()) else {
         return;
     };
-    let Some(ev_payload) = payload.get("payload") else {
+    if ev.creator_name.as_deref() != Some(TUNNEL_CREATOR) {
+        return;
+    }
+    if ev.name.as_deref() != Some("connection_requested") {
+        return;
+    }
+    let Some(block_id) = ev.block_id.as_deref() else {
         return;
     };
-    let Some(ev_client) = ev_payload.get("client").and_then(Value::as_str) else {
+    let Some(ev_client) = ev.payload.client.as_deref() else {
         return;
     };
     if Some(ev_client) != ctrl.client_id() {
         return;
     }
-    let Some(data_ref_id) = ev_payload.get("ref").and_then(Value::as_str) else {
+    let Some(data_ref_id) = ev.payload.data_ref.as_deref() else {
         return;
     };
 
@@ -1176,6 +1542,14 @@ fn handle_block_event(
     let ActiveKind::Listen { target } = &active.kind else {
         return;
     };
+    let Ok(permit) = relay_permits.clone().try_acquire_owned() else {
+        if verbose {
+            eprintln!(
+                "forward: relay cap reached ({MAX_CONCURRENT_RELAYS}), dropping connection for {block_id}"
+            );
+        }
+        return;
+    };
     let target = target.clone();
     let block_id_owned = block_id.to_owned();
 
@@ -1183,6 +1557,7 @@ fn handle_block_event(
         Ok(pending_call) => {
             let server_clone = server.clone();
             relays.spawn(async move {
+                let _permit = permit;
                 let ticket = match finish_data_ticket(pending_call).await {
                     Ok(ticket) => ticket,
                     Err(err) => {
@@ -1238,24 +1613,64 @@ enum ReconnectOutcome {
     SessionDestroyed,
 }
 
+fn handle_cmd_during_reconnect(
+    cmd: Option<TunnelCmd>,
+    active_blocks: &mut HashMap<String, ActiveBlock>,
+    shared: &Option<(Arc<Mutex<ManagerShared>>, Arc<Notify>)>,
+) -> Option<ReconnectOutcome> {
+    match cmd {
+        Some(TunnelCmd::Add { reply, .. }) => {
+            let _ = reply.send(Err(anyhow!("control connection is reconnecting")));
+            None
+        }
+        Some(TunnelCmd::Remove { block_id, reply }) => {
+            if let Some(mut removed) = active_blocks.remove(&block_id) {
+                removed.stop_local();
+            }
+            if let Some((st, changed)) = shared {
+                st.lock().unwrap().live_blocks.remove(&block_id);
+                changed.notify_one();
+            }
+            let _ = reply.send(());
+            if active_blocks.is_empty() {
+                Some(ReconnectOutcome::AllBlocksClosed)
+            } else {
+                None
+            }
+        }
+        Some(TunnelCmd::Shutdown) | None => Some(ReconnectOutcome::Shutdown),
+    }
+}
+
 async fn reconnect_control(
     server: &ServerAddress,
     session_id: &str,
     reconnect_token: &mut Option<String>,
     active_blocks: &mut HashMap<String, ActiveBlock>,
-    shutdown_rx: &mut oneshot::Receiver<()>,
+    cmd_rx: &mut mpsc::Receiver<TunnelCmd>,
+    shared: &Option<(Arc<Mutex<ManagerShared>>, Arc<Notify>)>,
     verbose: bool,
 ) -> ReconnectOutcome {
     let mut delay = RETRY_FIRST;
 
     loop {
         tokio::select! {
-            _ = &mut *shutdown_rx => return ReconnectOutcome::Shutdown,
+            cmd = cmd_rx.recv() => {
+                if let Some(outcome) = handle_cmd_during_reconnect(cmd, active_blocks, shared) {
+                    return outcome;
+                }
+                continue;
+            }
             _ = tokio::time::sleep(delay) => {}
         }
 
         let connect_result = tokio::select! {
-            _ = &mut *shutdown_rx => return ReconnectOutcome::Shutdown,
+            cmd = cmd_rx.recv() => {
+                if let Some(outcome) = handle_cmd_during_reconnect(cmd, active_blocks, shared) {
+                    return outcome;
+                }
+                continue;
+            }
             res = Control::connect(server, reconnect_token.as_deref()) => res,
         };
 
@@ -1274,7 +1689,12 @@ async fn reconnect_control(
         };
 
         let attach_result = tokio::select! {
-            _ = &mut *shutdown_rx => return ReconnectOutcome::Shutdown,
+            cmd = cmd_rx.recv() => {
+                if let Some(outcome) = handle_cmd_during_reconnect(cmd, active_blocks, shared) {
+                    return outcome;
+                }
+                continue;
+            }
             res = session::attach(&mut ctrl, session_id) => res,
         };
         if let Err(err) = attach_result {
@@ -1294,9 +1714,13 @@ async fn reconnect_control(
 
         let block_ids: Vec<String> = active_blocks.keys().cloned().collect();
         let mut transient_err = false;
+        let mut interrupted = None;
         for block_id in block_ids {
             let own_result = tokio::select! {
-                _ = &mut *shutdown_rx => return ReconnectOutcome::Shutdown,
+                cmd = cmd_rx.recv() => {
+                    interrupted = Some(handle_cmd_during_reconnect(cmd, active_blocks, shared));
+                    break;
+                }
                 res = session::own_block(&mut ctrl, BlockRef::new(session_id, &block_id), "take") => res,
             };
             match own_result {
@@ -1308,6 +1732,7 @@ async fn reconnect_control(
                 {
                     if let Some(mut removed) = active_blocks.remove(&block_id) {
                         removed.stop_local();
+                        notify_closed(shared, block_id);
                     }
                 }
                 Err(err) => {
@@ -1320,6 +1745,13 @@ async fn reconnect_control(
             }
         }
 
+        if let Some(maybe_outcome) = interrupted {
+            if let Some(outcome) = maybe_outcome {
+                return outcome;
+            }
+            delay = (delay * 2).min(RETRY_MAX);
+            continue;
+        }
         if active_blocks.is_empty() {
             return ReconnectOutcome::AllBlocksClosed;
         }
@@ -2099,5 +2531,201 @@ mod tests {
         drop(probe);
         let (_direct_listener, direct_bound) = bind_local_listener(&endpoint, true).await.unwrap();
         assert_eq!(direct_bound, format!("127.0.0.1:{preferred_port}"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_local_listener_unix_socket_is_private_atomic_and_cleaned_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zr-{}", crate::rex::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let endpoint = Endpoint::Unix {
+            path: sock_path.to_string_lossy().into_owned(),
+        };
+
+        let (listener, bound) = bind_local_listener(&endpoint, false).await.unwrap();
+        assert_eq!(bound, sock_path.to_string_lossy());
+
+        let meta = std::fs::symlink_metadata(&sock_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".zx")),
+            "staging dir left behind: {entries:?}"
+        );
+
+        let client_fut = tokio::net::UnixStream::connect(&sock_path);
+        let accept_fut = listener.accept();
+        let (client, accepted) = tokio::join!(client_fut, accept_fut);
+        assert!(client.is_ok());
+        assert!(accepted.is_ok());
+
+        drop(listener);
+        assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forward_manager_pools_session_control_and_notifies_on_block_closed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (listener, server) = bind_tcp().await;
+        let control_conns = Arc::new(AtomicUsize::new(0));
+        let next_block = Arc::new(AtomicUsize::new(0));
+        let closed_blocks = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let emit_server_close = Arc::new(Notify::new());
+
+        let control_conns_srv = Arc::clone(&control_conns);
+        let next_block_srv = Arc::clone(&next_block);
+        let closed_blocks_srv = Arc::clone(&closed_blocks);
+        let emit_server_close_srv = Arc::clone(&emit_server_close);
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut path = String::new();
+            let mut ws = accept_ws_with(stream, |req| {
+                path = req.uri().path().to_owned();
+            })
+            .await;
+            assert_eq!(path, "/api/control");
+            control_conns_srv.fetch_add(1, Ordering::SeqCst);
+            handshake_control(&mut ws, None).await.unwrap();
+
+            loop {
+                tokio::select! {
+                    () = emit_server_close_srv.notified() => {
+                        ws.send(Message::text(
+                            json!({
+                                "type": "event",
+                                "seq": 10,
+                                "payload": {
+                                    "type": "session_event",
+                                    "payload": {
+                                        "session_id": "session:1",
+                                        "event": {
+                                            "type": "block_closed",
+                                            "payload": {
+                                                "block_id": "block:2",
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = msg else {
+                            break;
+                        };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = &req["id"];
+                        let method = req["method"].as_str().unwrap();
+                        match method {
+                            "session.attach" => send_ok(&mut ws, id, json!({})).await,
+                            "session.list_blocks" => {
+                                send_ok(&mut ws, id, json!({"blocks": []})).await
+                            }
+                            "session.new_block" => {
+                                let n = next_block_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                                send_ok(
+                                    &mut ws,
+                                    id,
+                                    json!({"block_id": format!("block:{n}"), "revision": 1}),
+                                )
+                                .await;
+                            }
+                            "block.close" => {
+                                let block_id = req["payload"]["block_id"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                closed_blocks_srv.lock().await.push(block_id.clone());
+                                send_ok(
+                                    &mut ws,
+                                    id,
+                                    json!({"block_id": block_id, "revision": 2}),
+                                )
+                                .await;
+                            }
+                            other => panic!("unexpected method: {other}"),
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut manager = ForwardManager::new();
+        let changed = manager.changed_notifier();
+
+        let req1 = ForwardRequest::Spec(
+            parse_forward_spec(Direction::Local, "127.0.0.1:0:localhost:3001").unwrap(),
+        );
+        let req2 = ForwardRequest::Spec(
+            parse_forward_spec(Direction::Local, "127.0.0.1:0:localhost:3002").unwrap(),
+        );
+
+        let started1 = manager
+            .start(
+                "srv".to_owned(),
+                server.clone(),
+                "session:1".to_owned(),
+                req1,
+            )
+            .await
+            .unwrap();
+        let started2 = manager
+            .start(
+                "srv".to_owned(),
+                server.clone(),
+                "session:1".to_owned(),
+                req2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started1.block_id, "block:1");
+        assert_eq!(started2.block_id, "block:2");
+        assert_eq!(control_conns.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.active_count(), 2);
+
+        // Stop the first forward; the second must remain active on the same pooled connection.
+        manager.stop("block:1").await.unwrap();
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_owned("block:2"));
+        assert!(!manager.is_owned("block:1"));
+        assert_eq!(closed_blocks.lock().await.as_slice(), ["block:1"]);
+        assert_eq!(control_conns.load(Ordering::SeqCst), 1);
+
+        // Wait on changed_notifier for server-side block_closed on block:2.
+        let pruned = tokio::time::timeout(Duration::from_secs(2), async {
+            emit_server_close.notify_one();
+            loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let items = manager.prune_finished();
+                if !items.is_empty() {
+                    break items;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("changed_notifier should fire promptly on server-side block_closed");
+
+        assert_eq!(pruned, vec!["block:2".to_owned()]);
+        assert_eq!(manager.active_count(), 0);
+
+        manager.shutdown_all(Duration::from_secs(1)).await;
+        drop(manager);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

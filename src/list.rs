@@ -11,6 +11,7 @@ use crate::rex::control::Control;
 use crate::rex::{BlockRef, ServerAddress};
 use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
+use unicode_width::UnicodeWidthStr;
 
 struct MultiListReport {
     groups: Vec<(String, Vec<String>)>,
@@ -141,7 +142,7 @@ async fn format_sessions(
 ) -> Vec<String> {
     let width = sessions
         .iter()
-        .map(|session| clean_one_line(session::label_of(session)).chars().count())
+        .map(|session| clean_one_line(session::label_of(session)).width())
         .max()
         .unwrap_or(0);
     let pending_views: Vec<_> = sessions
@@ -247,7 +248,8 @@ fn format_session(
 ) -> Vec<String> {
     let id = clean_one_line(&session::id_of(entry));
     let label = clean_one_line(session::label_of(entry));
-    let mut lines = vec![format!("{label:width$}  {id}")];
+    let pad = width.saturating_sub(label.width());
+    let mut lines = vec![format!("{label}{}  {id}", " ".repeat(pad))];
     let Some(view) = view else {
         return lines;
     };
@@ -617,5 +619,20 @@ mod tests {
         let lines = format_sessions(&mut ctrl, sessions, Instant::now() + DISCOVERY_TIME).await;
         assert_eq!(lines[0], "work  session:1");
         assert_eq!(lines[2], "a     session:2");
+    }
+
+    #[tokio::test]
+    async fn format_sessions_aligns_wide_cjk_labels() {
+        let addr = spawn_mock_ls_server(json!([
+            {"session_id": "session:1", "label": "開発"},
+            {"session_id": "session:2", "label": "ab"},
+        ]))
+        .await;
+        let (mut ctrl, _events) = Control::connect(&addr, None).await.unwrap();
+        let sessions = session::list_all(&mut ctrl).await.unwrap();
+        let lines = format_sessions(&mut ctrl, sessions, Instant::now() + DISCOVERY_TIME).await;
+        // "開発" has display width 4 (2 chars), so "ab" gets 2 spaces of padding.
+        assert_eq!(lines[0], "開発  session:1");
+        assert_eq!(lines[2], "ab    session:2");
     }
 }
