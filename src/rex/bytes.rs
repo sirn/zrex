@@ -1,14 +1,15 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use super::{ServerAddress, Socket, data};
 
@@ -53,13 +54,15 @@ impl BytesStream {
     pub fn split(self) -> (BytesReader, BytesWriter) {
         let (sink, stream) = self.ws.split();
         let sink = Arc::new(Mutex::new(sink));
+        let pong_pending = Arc::new(AtomicBool::new(false));
         (
             BytesReader {
                 stream,
                 sink: Arc::clone(&sink),
+                pong_pending: Arc::clone(&pong_pending),
                 eof_received: false,
             },
-            BytesWriter { sink },
+            BytesWriter { sink, pong_pending },
         )
     }
 }
@@ -67,11 +70,12 @@ impl BytesStream {
 pub struct BytesReader {
     stream: SplitStream<Socket>,
     sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+    pong_pending: Arc<AtomicBool>,
     eof_received: bool,
 }
 
 impl BytesReader {
-    pub async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+    pub async fn read_chunk(&mut self) -> Result<Option<Bytes>> {
         loop {
             match self.stream.next().await {
                 Some(Ok(Message::Binary(bytes))) => {
@@ -79,16 +83,18 @@ impl BytesReader {
                         self.eof_received = true;
                         return Ok(None);
                     }
-                    return Ok(Some(bytes.to_vec()));
+                    return Ok(Some(bytes));
                 }
                 Some(Ok(Message::Ping(_))) => {
                     // Tungstenite queues the matching Pong frame automatically;
-                    // flush when the writer is idle, otherwise the writer will
-                    // flush it without stalling reads under write backpressure.
-                    if let Ok(mut sink) = self.sink.try_lock()
-                        && let Err(err) = sink.flush().await
-                    {
-                        return Err(BytesClose::Failed(err.to_string()).into());
+                    // flush when the writer is idle, otherwise mark it pending so
+                    // the writer flushes before dropping the sink lock.
+                    self.pong_pending.store(true, Ordering::Release);
+                    if let Ok(mut sink) = self.sink.try_lock() {
+                        self.pong_pending.store(false, Ordering::Release);
+                        if let Err(err) = sink.flush().await {
+                            return Err(BytesClose::Failed(err.to_string()).into());
+                        }
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {
@@ -136,6 +142,17 @@ impl BytesReader {
 
 pub struct BytesWriter {
     sink: Arc<Mutex<SplitSink<Socket, Message>>>,
+    pong_pending: Arc<AtomicBool>,
+}
+
+async fn flush_pending_pong(
+    sink: &mut SplitSink<Socket, Message>,
+    pong_pending: &AtomicBool,
+) -> Result<()> {
+    while pong_pending.swap(false, Ordering::AcqRel) {
+        sink.flush().await?;
+    }
+    Ok(())
 }
 
 impl BytesWriter {
@@ -147,12 +164,14 @@ impl BytesWriter {
         for chunk in data.chunks(MAX_FRAME_BYTES) {
             sink.send(Message::Binary(chunk.to_vec().into())).await?;
         }
+        flush_pending_pong(&mut sink, &self.pong_pending).await?;
         Ok(())
     }
 
     pub async fn send_eof(&mut self) -> Result<()> {
         let mut sink = self.sink.lock().await;
         sink.send(Message::Binary(Vec::new().into())).await?;
+        flush_pending_pong(&mut sink, &self.pong_pending).await?;
         Ok(())
     }
 
@@ -456,5 +475,57 @@ mod tests {
             "invalid base32 chars: {a}"
         );
         assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn bytes_writer_flushes_pending_pong_arriving_under_lock() {
+        let (listener, server) = bind_tcp().await;
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws_with(stream, |_| {}).await;
+            let _ = ws.next().await; // HELLO
+            ws.send(Message::Binary(welcome_frame([5u8; 16], 99).into()))
+                .await
+                .unwrap();
+            ws.send(Message::Ping(b"race".to_vec().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Binary(b"ok".to_vec().into()))
+                .await
+                .unwrap();
+
+            let mut saw_pong = false;
+            let mut saw_data = false;
+            while !(saw_pong && saw_data) {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                    .await
+                    .expect("expected pong and data promptly")
+                    .unwrap()
+                    .unwrap()
+                {
+                    Message::Pong(p) => {
+                        assert_eq!(p.as_ref(), b"race");
+                        saw_pong = true;
+                    }
+                    Message::Binary(b) if b.as_ref() == b"hi" => saw_data = true,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        });
+
+        let stream = BytesStream::open(&server, &test_ticket()).await.unwrap();
+        let (mut reader, mut writer) = stream.split();
+
+        // Hold the sink mutex so BytesReader cannot flush the Pong itself.
+        let held = Arc::clone(&writer.sink);
+        let guard = held.lock().await;
+        let chunk = reader.read_chunk().await.unwrap().unwrap();
+        assert_eq!(chunk.as_ref(), b"ok");
+        assert!(reader.pong_pending.load(Ordering::Acquire));
+        drop(guard);
+
+        writer.write_chunk(b"hi").await.unwrap();
+        server_task.await.unwrap();
     }
 }

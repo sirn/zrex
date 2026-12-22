@@ -80,41 +80,112 @@ pub enum Incoming {
     Unknown,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PerformRequest {
+    pub call_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlockEventEnvelope {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ClipboardWrittenPayload {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub id: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DesktopNotificationPayload {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TunnelConnectionPayload {
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(rename = "ref", default)]
+    pub data_ref: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TunnelConnectionEvent {
+    #[serde(default)]
+    pub creator_name: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub payload: TunnelConnectionPayload,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SelectedSession {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub view: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BootstrapReply {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub selected_session: Option<SelectedSession>,
+}
+
 pub fn local_client_label() -> Option<String> {
-    #[cfg(unix)]
-    {
-        if let Some(name) = unix_gethostname().and_then(|raw| sanitize_client_label(&raw)) {
-            return Some(name);
-        }
-        if let Some(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .ok()
-            .and_then(|raw| sanitize_client_label(&raw))
-        {
-            return Some(name);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(name) = std::env::var("COMPUTERNAME")
-            .ok()
-            .and_then(|raw| sanitize_client_label(&raw))
-        {
-            return Some(name);
-        }
-    }
-    std::env::var("HOSTNAME")
-        .ok()
-        .and_then(|raw| sanitize_client_label(&raw))
+    static LABEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                if let Some(name) = unix_gethostname().and_then(|raw| sanitize_client_label(&raw)) {
+                    return Some(name);
+                }
+                if let Some(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .and_then(|raw| sanitize_client_label(&raw))
+                {
+                    return Some(name);
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some(name) = std::env::var("COMPUTERNAME")
+                    .ok()
+                    .and_then(|raw| sanitize_client_label(&raw))
+                {
+                    return Some(name);
+                }
+            }
+            std::env::var("HOSTNAME")
+                .ok()
+                .and_then(|raw| sanitize_client_label(&raw))
+        })
+        .clone()
 }
 
 #[cfg(unix)]
 fn unix_gethostname() -> Option<String> {
-    unsafe extern "C" {
-        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
-    }
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
-    let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
     if rc != 0 {
         return None;
     }
@@ -176,7 +247,17 @@ pub fn unwrap_event(payload: &Value) -> Option<(String, Value)> {
     let event_name = event.get("type").and_then(Value::as_str)?.to_owned();
     let mut body = event.get("payload").cloned().unwrap_or(Value::Null);
     if let Some(session_id) = inner.get("session_id") {
-        body["session_id"] = session_id.clone();
+        match &mut body {
+            Value::Object(map) => {
+                map.insert("session_id".to_owned(), session_id.clone());
+            }
+            Value::Null => {
+                let mut map = serde_json::Map::new();
+                map.insert("session_id".to_owned(), session_id.clone());
+                body = Value::Object(map);
+            }
+            _ => {}
+        }
     }
     Some((event_name, body))
 }
@@ -228,6 +309,36 @@ mod tests {
         let (name, body) = unwrap_event(&server_event).unwrap();
         assert_eq!(name, "session_destroyed");
         assert_eq!(body["session_id"], "session:other");
+
+        for payload in [json!([1, 2]), json!("text"), json!(42), json!(true)] {
+            let malformed = json!({
+                "type": "session_event",
+                "payload": {
+                    "session_id": "session:1",
+                    "event": {
+                        "type": "odd",
+                        "payload": payload,
+                    }
+                }
+            });
+            let (name, body) = unwrap_event(&malformed).unwrap();
+            assert_eq!(name, "odd");
+            assert_eq!(body, payload);
+        }
+
+        let null_payload = json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": "session:1",
+                "event": {
+                    "type": "empty",
+                    "payload": null,
+                }
+            }
+        });
+        let (name, body) = unwrap_event(&null_payload).unwrap();
+        assert_eq!(name, "empty");
+        assert_eq!(body["session_id"], "session:1");
     }
 
     #[test]

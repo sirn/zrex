@@ -2,7 +2,8 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use super::{CONNECT_TIME, ServerAddress, Socket, frame};
 
@@ -12,6 +13,7 @@ const HELLO: u8 = 0x01;
 const RESUME: u8 = 0x02;
 const WELCOME: u8 = 0x81;
 const REJECT: u8 = 0x82;
+const DATA_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug)]
 pub struct StreamClosed {
@@ -39,30 +41,41 @@ impl std::fmt::Display for StreamClosed {
 impl std::error::Error for StreamClosed {}
 
 pub struct Data {
-    chunks: mpsc::UnboundedReceiver<Result<Vec<u8>>>,
+    chunks: mpsc::Receiver<Result<Bytes>>,
+    reader: JoinHandle<()>,
     pub nonce: u64,
     pub token: [u8; 16],
     pub received: u64,
 }
 
+impl Drop for Data {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 impl Data {
     pub async fn open(server: &ServerAddress, ticket: &str) -> Result<Self> {
-        Self::connect(server, hello_frame(ticket)?).await
+        Self::connect(server, hello_frame(ticket)?, 0).await
     }
 
     pub async fn resume(server: &ServerAddress, token: [u8; 16], received: u64) -> Result<Self> {
-        Self::connect(server, encode_resume(token, received)).await
+        Self::connect(server, encode_resume(token, received), received).await
     }
 
-    async fn connect(server: &ServerAddress, handshake: Vec<u8>) -> Result<Self> {
+    async fn connect(
+        server: &ServerAddress,
+        handshake: Vec<u8>,
+        initial_received: u64,
+    ) -> Result<Self> {
         let (mut ws, token, nonce) = open_data_socket(server, SUBPROTOCOL, handshake).await?;
 
-        let (chunks_tx, chunks_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        let (chunks_tx, chunks_rx) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let reader = tokio::spawn(async move {
             loop {
                 match ws.next().await {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if chunks_tx.send(Ok(bytes.to_vec())).is_err() {
+                        if chunks_tx.send(Ok(bytes)).await.is_err() {
                             return;
                         }
                     }
@@ -74,21 +87,33 @@ impl Data {
                                 .map(|frame| frame.reason.to_string())
                                 .unwrap_or_default(),
                         };
-                        let _ = chunks_tx.send(Err(closed.into()));
+                        let _ = chunks_tx.send(Err(closed.into())).await;
                         return;
                     }
                     Some(Ok(Message::Ping(_))) => {
-                        if ws.flush().await.is_err() {
-                            return;
+                        match tokio::time::timeout(CONNECT_TIME, ws.flush()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                let _ = chunks_tx.send(Err(error.into())).await;
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = chunks_tx
+                                    .send(Err(anyhow!("timed out flushing data pong")))
+                                    .await;
+                                return;
+                            }
                         }
                     }
                     Some(Ok(_)) => continue,
                     Some(Err(error)) => {
-                        let _ = chunks_tx.send(Err(error.into()));
+                        let _ = chunks_tx.send(Err(error.into())).await;
                         return;
                     }
                     None => {
-                        let _ = chunks_tx.send(Err(anyhow!("the data connection ended")));
+                        let _ = chunks_tx
+                            .send(Err(anyhow!("the data connection ended")))
+                            .await;
                         return;
                     }
                 }
@@ -97,23 +122,24 @@ impl Data {
 
         Ok(Self {
             chunks: chunks_rx,
+            reader,
             nonce,
             token,
-            received: 0,
+            received: initial_received,
         })
     }
 
-    pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>>> {
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes>> {
         let chunk = self.chunks.recv().await?;
         Some(self.record_chunk(chunk))
     }
 
-    pub fn try_next_chunk(&mut self) -> Option<Result<Vec<u8>>> {
+    pub fn try_next_chunk(&mut self) -> Option<Result<Bytes>> {
         let chunk = self.chunks.try_recv().ok()?;
         Some(self.record_chunk(chunk))
     }
 
-    fn record_chunk(&mut self, chunk: Result<Vec<u8>>) -> Result<Vec<u8>> {
+    fn record_chunk(&mut self, chunk: Result<Bytes>) -> Result<Bytes> {
         match chunk {
             Ok(bytes) => {
                 self.received += bytes.len() as u64;
@@ -245,7 +271,7 @@ mod tests {
         assert_eq!(data.token, [7u8; 16]);
 
         let chunk = data.next_chunk().await.unwrap().unwrap();
-        assert_eq!(chunk, b"hello ");
+        assert_eq!(chunk.as_ref(), b"hello ");
         assert_eq!(data.received, 6);
 
         let mut resumed = Data::resume(&server, data.token, data.received)
@@ -256,5 +282,103 @@ mod tests {
         let closed = err.downcast_ref::<StreamClosed>().unwrap();
         assert_eq!(closed.code, Some(4000));
         assert_eq!(closed.reason, "block closed");
+    }
+
+    #[tokio::test]
+    async fn second_resume_sends_cumulative_received_offset() {
+        let (listener, server) = bind_tcp().await;
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            let _ = ws.next().await;
+            let mut welcome = vec![WELCOME];
+            welcome.extend_from_slice(&[7u8; 16]);
+            welcome.extend_from_slice(&[0u8; 7]);
+            welcome.extend_from_slice(&1u64.to_le_bytes());
+            ws.send(Message::Binary(welcome.into())).await.unwrap();
+            ws.send(Message::Binary(b"hello ".to_vec().into()))
+                .await
+                .unwrap();
+
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_ws(stream2).await;
+            let Some(Ok(Message::Binary(resume1))) = ws2.next().await else {
+                panic!("expected first resume");
+            };
+            assert_eq!(u64::from_le_bytes(resume1[17..25].try_into().unwrap()), 6);
+            let mut welcome2 = vec![WELCOME];
+            welcome2.extend_from_slice(&[8u8; 16]);
+            welcome2.extend_from_slice(&[0u8; 7]);
+            welcome2.extend_from_slice(&2u64.to_le_bytes());
+            ws2.send(Message::Binary(welcome2.into())).await.unwrap();
+            ws2.send(Message::Binary(b"world".to_vec().into()))
+                .await
+                .unwrap();
+
+            let (stream3, _) = listener.accept().await.unwrap();
+            let mut ws3 = accept_ws(stream3).await;
+            let Some(Ok(Message::Binary(resume2))) = ws3.next().await else {
+                panic!("expected second resume");
+            };
+            assert_eq!(u64::from_le_bytes(resume2[17..25].try_into().unwrap()), 11);
+            let mut welcome3 = vec![WELCOME];
+            welcome3.extend_from_slice(&[9u8; 16]);
+            welcome3.extend_from_slice(&[0u8; 7]);
+            welcome3.extend_from_slice(&3u64.to_le_bytes());
+            ws3.send(Message::Binary(welcome3.into())).await.unwrap();
+        });
+
+        let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 16]);
+        let mut data = Data::open(&server, &ticket).await.unwrap();
+        assert_eq!(
+            data.next_chunk().await.unwrap().unwrap().as_ref(),
+            b"hello "
+        );
+        assert_eq!(data.received, 6);
+
+        let mut resumed1 = Data::resume(&server, data.token, data.received)
+            .await
+            .unwrap();
+        assert_eq!(resumed1.received, 6);
+        assert_eq!(
+            resumed1.next_chunk().await.unwrap().unwrap().as_ref(),
+            b"world"
+        );
+        assert_eq!(resumed1.received, 11);
+
+        let resumed2 = Data::resume(&server, resumed1.token, resumed1.received)
+            .await
+            .unwrap();
+        assert_eq!(resumed2.received, 11);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_data_aborts_reader_and_closes_socket() {
+        let (listener, server) = bind_tcp().await;
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            let _ = ws.next().await;
+            let mut welcome = vec![WELCOME];
+            welcome.extend_from_slice(&[3u8; 16]);
+            welcome.extend_from_slice(&[0u8; 7]);
+            welcome.extend_from_slice(&1u64.to_le_bytes());
+            ws.send(Message::Binary(welcome.into())).await.unwrap();
+            // Wait until client drops Data and aborts the reader task.
+            let _ = ws.next().await;
+            let _ = closed_tx.send(());
+        });
+
+        let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([2u8; 16]);
+        let data = Data::open(&server, &ticket).await.unwrap();
+        drop(data);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed_rx)
+            .await
+            .expect("server should see socket close promptly")
+            .unwrap();
     }
 }

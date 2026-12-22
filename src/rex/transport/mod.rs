@@ -4,13 +4,14 @@ mod unix;
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use tokio_tungstenite::client_async_tls;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{Connector, client_async_tls_with_config};
 
 use super::{CONNECT_TIME, Socket, Stream};
 use http::HttpAddress;
@@ -61,10 +62,10 @@ impl OpenFailure {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ServerAddress(Kind);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Kind {
     Http(HttpAddress),
     Unix(UnixAddress),
@@ -194,11 +195,36 @@ impl ServerAddress {
     }
 }
 
+fn tls_connector() -> Connector {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let root_store = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("valid default TLS protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        )
+    });
+    Connector::Rustls(Arc::clone(config))
+}
+
 pub(super) async fn upgrade_websocket<S: Stream + 'static>(
     request: WsRequest,
     stream: S,
 ) -> Result<Socket> {
-    let (socket, _) = client_async_tls(request, Box::new(stream) as Box<dyn Stream>).await?;
+    let (socket, _) = client_async_tls_with_config(
+        request,
+        Box::new(stream) as Box<dyn Stream>,
+        None,
+        Some(tls_connector()),
+    )
+    .await?;
     Ok(socket)
 }
 

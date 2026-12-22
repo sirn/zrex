@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 use super::{OpenFailure, Transport, decode_percent, upgrade_websocket};
 use crate::rex::{LOCAL_PROBE_TIME, Socket, with_timeout};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct UnixAddress(PathBuf);
 
 impl UnixAddress {
