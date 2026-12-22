@@ -4,6 +4,7 @@ mod completion;
 mod config;
 mod discovery;
 mod forward;
+mod fs_util;
 mod list;
 mod picker;
 mod rex;

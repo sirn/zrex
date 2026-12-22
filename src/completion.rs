@@ -2,9 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -126,7 +124,7 @@ pub(crate) fn install_completion(
     fs::create_dir_all(&target_dir)
         .with_context(|| format!("could not create {}", target_dir.display()))?;
     let target_path = target_dir.join(shell.filename());
-    write_file_atomic(&target_dir, &target_path, shell.script().as_bytes())?;
+    crate::fs_util::write_file_atomic(&target_path, shell.script().as_bytes(), None)?;
 
     let mut message = format!("installed {}", target_path.display());
     if shell == Shell::Zsh {
@@ -143,48 +141,6 @@ pub(crate) fn install_completion(
         }
     }
     Ok(message)
-}
-
-fn write_file_atomic(dir: &Path, path: &Path, contents: &[u8]) -> Result<()> {
-    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("completion");
-    let mut opened = None;
-    for _ in 0..16 {
-        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{name}.tmp.{pid}.{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                opened = Some((candidate, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err).with_context(|| format!("could not write {}", path.display()));
-            }
-        }
-    }
-    let Some((tmp_path, mut file)) = opened else {
-        anyhow::bail!("could not create temporary file in {}", dir.display());
-    };
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)
-    })();
-    if let Err(err) = result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("could not write {}", path.display()));
-    }
-    Ok(())
 }
 
 fn zsh_quote(value: &str) -> String {
@@ -758,6 +714,8 @@ fn dedupe(items: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use serde_json::json;
 
     use super::*;
