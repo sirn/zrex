@@ -256,18 +256,18 @@ fn read_until_wake(
     let mut buf = [0u8; 4096];
     loop {
         let mut fds = [
-            libc_pollfd {
+            libc::pollfd {
                 fd: input_fd,
-                events: POLLIN,
+                events: libc::POLLIN,
                 revents: 0,
             },
-            libc_pollfd {
+            libc::pollfd {
                 fd: wake_fd,
-                events: POLLIN,
+                events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let ready = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2 as libc::nfds_t, -1) };
         if ready < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -301,19 +301,19 @@ pub(super) struct ProbeOutcome {
 
 fn drain_ready_input(fd: i32, input: &mut impl Read, chunk: &mut [u8]) {
     loop {
-        let mut pfd = libc_pollfd {
+        let mut pfd = libc::pollfd {
             fd,
-            events: POLLIN,
+            events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { poll(&mut pfd, 1, 0) };
+        let ready = unsafe { libc::poll(&mut pfd, 1 as libc::nfds_t, 0) };
         if ready < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if ready == 0 || (pfd.revents & POLLIN) == 0 {
+        if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
             break;
         }
         match input.read(chunk) {
@@ -338,12 +338,12 @@ fn poll_until(
             break;
         };
         let timeout_ms = (remaining.as_millis() as i32).max(1);
-        let mut pfd = libc_pollfd {
+        let mut pfd = libc::pollfd {
             fd,
-            events: POLLIN,
+            events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        let ready = unsafe { libc::poll(&mut pfd, 1 as libc::nfds_t, timeout_ms) };
         if ready < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -470,18 +470,18 @@ pub(super) struct Screen {
 impl Screen {
     pub(super) fn enter(terminal_mode: TerminalMode) -> Result<Self> {
         enable_raw_mode()?;
-        let mut stdout = std::io::stdout();
-        // Clear any leftover OSC 4/10/11/12 overrides before probing the host
-        // terminal's theme, and save the host title so RESET_MODES can restore it.
-        stdout.write_all(RESET_COLORS)?;
-        stdout.write_all(b"\x1b[22;0t")?;
-        stdout.flush()?;
-        Ok(Self {
-            stdout,
+        let mut screen = Self {
+            stdout: std::io::stdout(),
             entered: true,
             host_replied: false,
             terminal_mode,
-        })
+        };
+        // Clear any leftover OSC 4/10/11/12 overrides before probing the host
+        // terminal's theme, and save the host title so RESET_MODES can restore it.
+        screen.stdout.write_all(RESET_COLORS)?;
+        screen.stdout.write_all(b"\x1b[22;0t")?;
+        screen.stdout.flush()?;
+        Ok(screen)
     }
 
     /// Returns the theme and any unfinished reply state if the probe timed out.
@@ -512,17 +512,21 @@ impl Screen {
         self.entered = false;
         let wait_for_dsr = self.host_replied || host_replied;
         let mut stdin = std::io::stdin();
-        let saw_detach = drain_after_reset_with(
+        let io_result = drain_after_reset_with(
             &mut self.stdout,
             &mut stdin,
             detach_key,
             wait_for_dsr,
             DETACH_DRAIN_IDLE,
             DETACH_DRAIN_MAX,
-        )?;
-        if self.terminal_mode == TerminalMode::RestoreOnLeave {
-            disable_raw_mode()?;
-        }
+        );
+        let raw_result = if self.terminal_mode == TerminalMode::RestoreOnLeave {
+            disable_raw_mode().map_err(anyhow::Error::from)
+        } else {
+            Ok(())
+        };
+        let saw_detach = io_result?;
+        raw_result?;
         Ok(saw_detach)
     }
 
@@ -531,11 +535,18 @@ impl Screen {
             return Ok(());
         }
         self.entered = false;
-        self.stdout.write_all(RESET_MODES)?;
-        self.stdout.flush()?;
-        if self.terminal_mode == TerminalMode::RestoreOnLeave {
-            disable_raw_mode()?;
-        }
+        let io_result = self
+            .stdout
+            .write_all(RESET_MODES)
+            .and_then(|()| self.stdout.flush())
+            .map_err(anyhow::Error::from);
+        let raw_result = if self.terminal_mode == TerminalMode::RestoreOnLeave {
+            disable_raw_mode().map_err(anyhow::Error::from)
+        } else {
+            Ok(())
+        };
+        io_result?;
+        raw_result?;
         Ok(())
     }
 }
@@ -544,19 +555,6 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave_immediate();
     }
-}
-
-const POLLIN: i16 = 0x0001;
-
-#[repr(C)]
-struct libc_pollfd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-unsafe extern "C" {
-    fn poll(fds: *mut libc_pollfd, nfds: usize, timeout: i32) -> i32;
 }
 
 #[cfg(test)]

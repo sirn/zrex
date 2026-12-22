@@ -1,10 +1,9 @@
 use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::rex::BlockRef;
-use crate::rex::control::Control;
-
-use super::opt_str;
+use crate::rex::control::{Control, PendingCall};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelFlavor {
@@ -50,42 +49,66 @@ pub struct TunnelInfo {
     pub connections: u64,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RawTunnelInfo {
+    #[serde(default)]
+    flavor: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    requested_path: Option<String>,
+    #[serde(default)]
+    ssh_agent: bool,
+    #[serde(default)]
+    client_address: Option<String>,
+    #[serde(default)]
+    client_target: Option<String>,
+    #[serde(default)]
+    last_owner: Option<String>,
+    #[serde(default)]
+    connections: u64,
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
+pub fn start_tunnel_info(ctrl: &mut Control, block: BlockRef<'_>) -> Result<PendingCall> {
+    ctrl.start_call_guarded(
+        "com.superlogical.tunnel.info",
+        json!({
+            "session_id": block.session_id,
+            "block_id": block.block_id,
+            "args": {},
+        }),
+    )
+}
+
 pub async fn tunnel_info(ctrl: &mut Control, block: BlockRef<'_>) -> Result<TunnelInfo> {
-    let reply = ctrl
-        .call(
-            "com.superlogical.tunnel.info",
-            json!({
-                "session_id": block.session_id,
-                "block_id": block.block_id,
-                "args": {},
-            }),
-        )
-        .await?;
+    let reply = start_tunnel_info(ctrl, block)?.finish().await?;
     parse_tunnel_info(&reply)
 }
 
-fn parse_tunnel_info(reply: &Value) -> Result<TunnelInfo> {
-    let raw_flavor = reply
-        .get("flavor")
-        .and_then(Value::as_str)
+pub fn parse_tunnel_info(reply: &Value) -> Result<TunnelInfo> {
+    let raw: RawTunnelInfo = serde_json::from_value(reply.clone())
+        .map_err(|err| anyhow!("invalid com.superlogical.tunnel.info response: {err}"))?;
+    let raw_flavor = raw
+        .flavor
+        .as_deref()
         .ok_or_else(|| anyhow!("com.superlogical.tunnel.info returned no flavor"))?;
     let flavor = TunnelFlavor::parse(raw_flavor)?;
     Ok(TunnelInfo {
         flavor,
-        target: opt_str(reply, "target"),
-        address: opt_str(reply, "address"),
-        requested_path: opt_str(reply, "requested_path"),
-        ssh_agent: reply
-            .get("ssh_agent")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        client_address: opt_str(reply, "client_address"),
-        client_target: opt_str(reply, "client_target"),
-        last_owner: opt_str(reply, "last_owner"),
-        connections: reply
-            .get("connections")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        target: non_empty(raw.target),
+        address: non_empty(raw.address),
+        requested_path: non_empty(raw.requested_path),
+        ssh_agent: raw.ssh_agent,
+        client_address: non_empty(raw.client_address),
+        client_target: non_empty(raw.client_target),
+        last_owner: non_empty(raw.last_owner),
+        connections: raw.connections,
     })
 }
 

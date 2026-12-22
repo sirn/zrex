@@ -10,13 +10,13 @@ pub mod tunnel;
 
 pub use crate::rex::control::PendingCall;
 pub use terminal::{
-    ListeningPort, MAX_BLOB_BYTES, active_window_id, block_of, ensure_window, fallback_title_for,
-    has_agent_process, has_block, is_default_window_label, is_known_agent_name,
+    ListeningPort, MAX_BLOB_BYTES, MAX_TOTAL_BLOB_BYTES, active_window_id, block_of, ensure_window,
+    fallback_title_for, has_agent_process, has_block, is_default_window_label, is_known_agent_name,
     live_terminal_title, new_window, owner_of, process_name, read_blob, resolve_block,
     resolved_terminal_title, select_window, start_terminal_process, start_terminal_program_status,
     start_terminal_title, terminal_ports, windows,
 };
-pub use tunnel::{TunnelFlavor, TunnelInfo, tunnel_info};
+pub use tunnel::{TunnelFlavor, TunnelInfo, parse_tunnel_info, start_tunnel_info, tunnel_info};
 
 pub async fn optional_reply(call: Result<PendingCall>, deadline: Instant) -> Option<Value> {
     call.ok()?.wait_until(deadline).await.ok()
@@ -141,17 +141,21 @@ pub struct ClientRecord {
     pub connection_state: String,
 }
 
+pub fn start_list_blocks(ctrl: &mut Control, session_id: &str) -> Result<PendingCall> {
+    ctrl.start_call_guarded("session.list_blocks", json!({"session_id": session_id}))
+}
+
 pub async fn list_blocks(ctrl: &mut Control, session_id: &str) -> Result<Vec<BlockRecord>> {
-    let reply = ctrl
-        .call("session.list_blocks", json!({"session_id": session_id}))
-        .await?;
+    let reply = start_list_blocks(ctrl, session_id)?.finish().await?;
     Ok(parse_block_records(&reply))
 }
 
+pub fn start_list_clients(ctrl: &mut Control, session_id: &str) -> Result<PendingCall> {
+    ctrl.start_call_guarded("session.list_clients", json!({"session_id": session_id}))
+}
+
 pub async fn list_clients(ctrl: &mut Control, session_id: &str) -> Result<Vec<ClientRecord>> {
-    let reply = ctrl
-        .call("session.list_clients", json!({"session_id": session_id}))
-        .await?;
+    let reply = start_list_clients(ctrl, session_id)?.finish().await?;
     Ok(parse_client_records(&reply))
 }
 
@@ -215,7 +219,7 @@ pub(crate) fn opt_str(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_block_records(reply: &Value) -> Vec<BlockRecord> {
+pub fn parse_block_records(reply: &Value) -> Vec<BlockRecord> {
     let Some(blocks) = reply.get("blocks").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -244,7 +248,7 @@ fn parse_block_records(reply: &Value) -> Vec<BlockRecord> {
         .collect()
 }
 
-fn parse_client_records(reply: &Value) -> Vec<ClientRecord> {
+pub fn parse_client_records(reply: &Value) -> Vec<ClientRecord> {
     let Some(clients) = reply.get("clients").and_then(Value::as_array) else {
         return Vec::new();
     };
