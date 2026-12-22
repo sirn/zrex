@@ -24,9 +24,11 @@ mod theme;
 mod tree;
 mod view;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -34,11 +36,13 @@ use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 use crate::app as client;
 use crate::config::{self, DISCOVERY_TIME, DetachKey, PickerLayout, Server, ServerConfig};
-use crate::discovery::{DiscoveryStream, LocalDiscovery, NO_SERVER_FOUND, probe_local};
+use crate::discovery::{
+    DiscoveryStream, LocalDiscovery, NO_SERVER_FOUND, ProbeOutcome, probe_local,
+};
 use crate::forward::browser;
 use crate::forward::store::{ForwardLock, ForwardStore, PersistedForward};
-use crate::forward::tunnel::{ForwardEntry, ForwardManager, list_server_forwards};
-use crate::rex::{BlockRef, ServerAddress, control::Control};
+use crate::forward::tunnel::{ForwardEntry, ForwardManager, finish_server_forwards_from_blocks};
+use crate::rex::{BlockRef, CONNECT_TIME, ServerAddress, control::Control};
 use crate::session;
 use crate::text::{clean_one_line, clean_truncated};
 
@@ -63,18 +67,166 @@ struct ServerDiscovery {
     forwards: Vec<ForwardEntry>,
 }
 
-fn start_discovery(loaded: &LoadedServers) -> PickerDiscoveryStream<'static> {
+#[derive(Clone, Copy, Debug)]
+struct FailureBackoff {
+    consecutive: u32,
+    retry_after: Instant,
+}
+
+pub(super) struct DiscoveryPool {
+    connections: HashMap<ServerAddress, Control>,
+    backoff: HashMap<ServerAddress, FailureBackoff>,
+}
+
+impl DiscoveryPool {
+    pub(super) fn new() -> Self {
+        Self {
+            connections: HashMap::new(),
+            backoff: HashMap::new(),
+        }
+    }
+
+    pub(super) fn should_skip(&self, addr: &ServerAddress, silent: bool, now: Instant) -> bool {
+        silent
+            && self
+                .backoff
+                .get(addr)
+                .is_some_and(|entry| now < entry.retry_after)
+    }
+
+    pub(super) fn take_connection(&mut self, addr: &ServerAddress) -> Option<Control> {
+        let ctrl = self.connections.remove(addr)?;
+        (!ctrl.is_lost()).then_some(ctrl)
+    }
+
+    pub(super) fn return_connection(&mut self, addr: ServerAddress, ctrl: Control) {
+        self.backoff.remove(&addr);
+        if !ctrl.is_lost() {
+            self.connections.insert(addr, ctrl);
+        }
+    }
+
+    pub(super) fn record_failure(&mut self, addr: ServerAddress, now: Instant) {
+        self.connections.remove(&addr);
+        let consecutive = self
+            .backoff
+            .get(&addr)
+            .map_or(1, |entry| entry.consecutive.saturating_add(1));
+        let secs = 3u64
+            .saturating_mul(1u64 << consecutive.saturating_sub(1).min(4))
+            .min(30);
+        self.backoff.insert(
+            addr,
+            FailureBackoff {
+                consecutive,
+                retry_after: now + Duration::from_secs(secs),
+            },
+        );
+    }
+
+    pub(super) fn clear_connections(&mut self) {
+        self.connections.clear();
+    }
+}
+
+fn start_discovery_pooled(
+    loaded: &LoadedServers,
+    silent: bool,
+    pool: Rc<RefCell<DiscoveryPool>>,
+) -> PickerDiscoveryStream<'static> {
     let servers = loaded.servers.clone();
     let local_discovery = loaded.local_discovery;
     let deadline = Instant::now() + DISCOVERY_TIME;
-    new_discovery_stream(
+    new_pooled_discovery_stream(
         servers,
         local_discovery,
         async move |excluded| probe_local(local_discovery, excluded).await,
         deadline,
+        silent,
+        pool,
     )
 }
 
+fn new_pooled_discovery_stream<'a, F>(
+    servers: Vec<Server>,
+    local_discovery: LocalDiscovery,
+    local_probe: F,
+    deadline: Instant,
+    silent: bool,
+    pool: Rc<RefCell<DiscoveryPool>>,
+) -> PickerDiscoveryStream<'a>
+where
+    F: AsyncFnOnce(&[ServerAddress]) -> Result<Option<(ServerAddress, Control)>> + 'a,
+{
+    DiscoveryStream::new_with_runner(
+        servers,
+        local_discovery,
+        local_probe,
+        deadline,
+        |server, mut ctrl, deadline| async move {
+            discover_server_with_forwards(&mut ctrl, &server, deadline).await
+        },
+        move |server, deadline| {
+            let pool = Rc::clone(&pool);
+            async move {
+                if pool
+                    .borrow()
+                    .should_skip(&server.address, silent, Instant::now())
+                {
+                    return ProbeOutcome::Skipped;
+                }
+
+                let cached = pool.borrow_mut().take_connection(&server.address);
+                if let Some(mut ctrl) = cached {
+                    if let Ok(value) =
+                        discover_server_with_forwards(&mut ctrl, &server, deadline).await
+                    {
+                        pool.borrow_mut()
+                            .return_connection(server.address.clone(), ctrl);
+                        return ProbeOutcome::Connected { server, value };
+                    }
+                    drop(ctrl);
+                }
+
+                match timeout_at(
+                    deadline,
+                    Control::connect_once(&server.address, None, CONNECT_TIME),
+                )
+                .await
+                .context("discovery timed out")
+                {
+                    Ok(Ok((mut ctrl, _events))) => {
+                        match discover_server_with_forwards(&mut ctrl, &server, deadline).await {
+                            Ok(value) => {
+                                pool.borrow_mut()
+                                    .return_connection(server.address.clone(), ctrl);
+                                ProbeOutcome::Connected { server, value }
+                            }
+                            Err(error) => {
+                                pool.borrow_mut()
+                                    .record_failure(server.address.clone(), Instant::now());
+                                ProbeOutcome::Failed {
+                                    server: Some(server),
+                                    error,
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(error)) | Err(error) => {
+                        pool.borrow_mut()
+                            .record_failure(server.address.clone(), Instant::now());
+                        ProbeOutcome::Failed {
+                            server: Some(server),
+                            error,
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+#[cfg(test)]
 fn new_discovery_stream<'a, F>(
     servers: Vec<Server>,
     local_discovery: LocalDiscovery,
@@ -91,29 +243,9 @@ where
         deadline,
         "discovery timed out",
         |server, mut ctrl, deadline| async move {
-            let mut discovery = discover_with_control(&mut ctrl, &server, deadline).await?;
-            discovery.forwards = discover_forwards(&mut ctrl, &server.name, deadline).await;
-            Ok(discovery)
+            discover_server_with_forwards(&mut ctrl, &server, deadline).await
         },
     )
-}
-
-/// Tunnels decorate the list, so a slow or failing query leaves the host
-/// without forward rows instead of failing discovery.
-async fn discover_forwards(
-    ctrl: &mut Control,
-    server_name: &str,
-    deadline: Instant,
-) -> Vec<ForwardEntry> {
-    match timeout_at(
-        deadline,
-        list_server_forwards(ctrl, Some(server_name), None),
-    )
-    .await
-    {
-        Ok(Ok(entries)) => entries,
-        _ => Vec::new(),
-    }
 }
 
 fn missing_views_warning(server_name: &str, missing_views: usize) -> Option<String> {
@@ -442,12 +574,14 @@ pub async fn run(
 ) -> Result<()> {
     client::ensure_terminal()?;
     let loaded = load_servers(server_config).await?;
-    let mut forwards = PickerForwards::open();
+    let forwards = Rc::new(tokio::sync::Mutex::new(PickerForwards::open()));
     let result = tokio::select! {
-        res = runtime::run(&loaded, detach_key, layout, &mut forwards) => res,
+        res = runtime::run(&loaded, detach_key, layout, Rc::clone(&forwards)) => res,
         _ = wait_for_termination_signal() => Ok(RunExit::Quit),
     };
     forwards
+        .lock()
+        .await
         .manager
         .shutdown_all(FORWARDS_SHUTDOWN_TIMEOUT)
         .await;
@@ -696,6 +830,89 @@ async fn discover_with_control(
     })
 }
 
+async fn discover_server_with_forwards(
+    ctrl: &mut Control,
+    server: &Server,
+    deadline: Instant,
+) -> Result<ServerDiscovery> {
+    let entries = timeout_at(deadline, session::list_all(ctrl))
+        .await
+        .context("discovery timed out")??;
+
+    let mut sessions = Vec::new();
+    let mut views = FuturesUnordered::new();
+    let mut block_calls = Vec::new();
+    for entry in &entries {
+        let id = session::id_of(entry);
+        if id.is_empty() {
+            continue;
+        }
+        let session_index = sessions.len();
+        let session_label = label_or_id(session::label_of(entry), &id);
+        sessions.push((id.clone(), session_label.clone()));
+        let reply = session::start_view(ctrl, &id);
+        block_calls.push((
+            id.clone(),
+            session_label.clone(),
+            session::start_list_blocks(ctrl, &id),
+        ));
+        let server_name = server.name.clone();
+        views.push(async move {
+            let view = session::optional_reply(reply, deadline).await?;
+            Some((
+                session_index,
+                targets(&server_name, session_index, &session_label, &id, &view),
+            ))
+        });
+    }
+
+    let mut missing_views = 0;
+    let mut pending_targets = Vec::new();
+    while let Some(view) = views.next().await {
+        if let Some((index, targets)) = view {
+            pending_targets.push(describe_targets(ctrl, deadline, index, targets));
+        } else {
+            missing_views += 1;
+        }
+    }
+
+    let (mut groups, forwards) = tokio::join!(join_all(pending_targets), async {
+        if block_calls.is_empty() {
+            return Vec::new();
+        }
+        let results = join_all(block_calls.into_iter().map(
+            |(session_id, session_label, call)| async move {
+                let reply = session::optional_reply(call, deadline).await?;
+                let blocks = session::parse_block_records(&reply);
+                (!blocks.is_empty()).then_some((session_id, session_label, blocks))
+            },
+        ))
+        .await;
+        let session_blocks: Vec<_> = results.into_iter().flatten().collect();
+        if session_blocks.is_empty() {
+            return Vec::new();
+        }
+        timeout_at(
+            deadline,
+            finish_server_forwards_from_blocks(ctrl, Some(&server.name), session_blocks),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    });
+    groups.sort_unstable_by_key(|(index, _)| *index);
+    Ok(ServerDiscovery {
+        sessions,
+        targets: groups
+            .into_iter()
+            .flat_map(|(_, targets)| targets)
+            .collect(),
+        missing_views,
+        forwards,
+    })
+}
+
 fn describe_targets(
     ctrl: &mut Control,
     deadline: Instant,
@@ -812,6 +1029,7 @@ mod tests {
                     "com.superlogical.terminal.process" => {
                         json!({"foreground": null, "child": null})
                     }
+                    "session.list_blocks" => json!({"blocks": []}),
                     other => panic!("unexpected method {other}"),
                 };
                 ws.send(Message::text(
@@ -1481,6 +1699,7 @@ mod tests {
                     "com.superlogical.terminal.process" => {
                         json!({"foreground": null, "child": null})
                     }
+                    "session.list_blocks" => json!({"blocks": []}),
                     other => panic!("unexpected method {other}"),
                 };
                 ws.send(Message::text(
@@ -1573,5 +1792,163 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_pool_reuses_connection_and_reconnects_after_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use crate::rex::test_support::{accept_ws, handshake_control};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let drop_first = Arc::new(Notify::new());
+
+        let accepts_srv = Arc::clone(&accepts);
+        let drop_first_srv = Arc::clone(&drop_first);
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = accept_ws(stream).await;
+                handshake_control(&mut ws, None).await.unwrap();
+                loop {
+                    tokio::select! {
+                        () = drop_first_srv.notified(), if idx == 0 => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        msg = ws.next() => {
+                            let Some(Ok(Message::Text(text))) = msg else {
+                                break;
+                            };
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            let id = req["id"].as_str().unwrap();
+                            let payload = match req["method"].as_str().unwrap() {
+                                "session.attach_all" => json!({"sessions": []}),
+                                other => panic!("unexpected method {other}"),
+                            };
+                            ws.send(Message::text(
+                                json!({"type": "response", "id": id, "seq": 0, "payload": payload})
+                                    .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        let server = Server {
+            name: "pooled".to_owned(),
+            address: format!("http://{addr}").parse().unwrap(),
+        };
+        let pool = Rc::new(RefCell::new(DiscoveryPool::new()));
+
+        for pass in 0..3 {
+            if pass == 2 {
+                drop_first.notify_one();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut stream = new_pooled_discovery_stream(
+                vec![server.clone()],
+                LocalDiscovery::None,
+                async |_| Ok(None),
+                Instant::now() + Duration::from_secs(2),
+                pass > 0,
+                Rc::clone(&pool),
+            );
+            let event = stream.next().await.unwrap();
+            assert!(
+                matches!(event.outcome, ProbeOutcome::Connected { .. }),
+                "pass {pass} failed: {:?}",
+                event.outcome
+            );
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                if pass < 2 { 1 } else { 2 },
+                "unexpected connection count on pass {pass}"
+            );
+        }
+
+        pool.borrow_mut().clear_connections();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_pool_backs_off_during_silent_passes_and_resets_on_explicit() {
+        use tokio::net::TcpListener;
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let address: ServerAddress = format!("http://{dead_addr}").parse().unwrap();
+        let server = Server {
+            name: "dead".to_owned(),
+            address: address.clone(),
+        };
+        let pool = Rc::new(RefCell::new(DiscoveryPool::new()));
+
+        // Verify exponential backoff schedule: 3 -> 6 -> 12 -> 24 -> 30s.
+        let now = Instant::now();
+        for expected_secs in [3u64, 6, 12, 24, 30, 30] {
+            pool.borrow_mut().record_failure(address.clone(), now);
+            let retry_after = pool.borrow().backoff[&address].retry_after;
+            assert_eq!(
+                retry_after.duration_since(now),
+                Duration::from_secs(expected_secs)
+            );
+        }
+
+        // Silent pass skips server while in backoff.
+        let mut silent_stream = new_pooled_discovery_stream(
+            vec![server.clone()],
+            LocalDiscovery::None,
+            async |_| Ok(None),
+            Instant::now() + Duration::from_secs(2),
+            true,
+            Rc::clone(&pool),
+        );
+        let event = silent_stream.next().await.unwrap();
+        assert!(matches!(event.outcome, ProbeOutcome::Skipped));
+
+        // Explicit pass ignores backoff and attempts to connect.
+        let mut explicit_stream = new_pooled_discovery_stream(
+            vec![server],
+            LocalDiscovery::None,
+            async |_| Ok(None),
+            Instant::now() + Duration::from_secs(2),
+            false,
+            Rc::clone(&pool),
+        );
+        let event = explicit_stream.next().await.unwrap();
+        assert!(matches!(event.outcome, ProbeOutcome::Failed { .. }));
+
+        // Returning a live connection resets backoff.
+        let (listener, live_addr) = crate::rex::test_support::bind_tcp().await;
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = crate::rex::test_support::accept_ws(stream).await;
+            crate::rex::test_support::handshake_control(&mut ws, None)
+                .await
+                .unwrap();
+            let _ = ws.next().await;
+        });
+        let (ctrl, _events) = Control::connect(&live_addr, None).await.unwrap();
+        pool.borrow_mut().record_failure(live_addr.clone(), now);
+        assert!(pool.borrow().should_skip(&live_addr, true, now));
+        pool.borrow_mut().return_connection(live_addr.clone(), ctrl);
+        assert!(!pool.borrow().should_skip(&live_addr, true, now));
+        pool.borrow_mut().clear_connections();
+        let _ = srv.await;
     }
 }

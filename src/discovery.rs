@@ -108,6 +108,57 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
         Fut: Future<Output = Result<T>> + 'a,
     {
         let query = Arc::new(query);
+        let local_query = Arc::clone(&query);
+        Self::new_with_runner(
+            servers,
+            local_mode,
+            local_probe,
+            deadline,
+            move |server, ctrl, deadline| local_query(server, ctrl, deadline),
+            move |server, deadline| {
+                let query = Arc::clone(&query);
+                async move {
+                    match timeout_at(
+                        deadline,
+                        Control::connect_once(&server.address, None, crate::rex::CONNECT_TIME),
+                    )
+                    .await
+                    .context(timeout_context)
+                    {
+                        Ok(Ok((ctrl, _events))) => {
+                            match query(server.clone(), ctrl, deadline).await {
+                                Ok(value) => ProbeOutcome::Connected { server, value },
+                                Err(error) => ProbeOutcome::Failed {
+                                    server: Some(server),
+                                    error,
+                                },
+                            }
+                        }
+                        Ok(Err(error)) | Err(error) => ProbeOutcome::Failed {
+                            server: Some(server),
+                            error,
+                        },
+                    }
+                }
+            },
+        )
+    }
+
+    pub fn new_with_runner<P, F, Fut, R, RFut>(
+        servers: Vec<Server>,
+        local_mode: LocalDiscovery,
+        local_probe: P,
+        deadline: Instant,
+        local_query: F,
+        server_runner: R,
+    ) -> Self
+    where
+        P: AsyncFnOnce(&[ServerAddress]) -> Result<Option<(ServerAddress, Control)>> + 'a,
+        F: Fn(Server, Control, Instant) -> Fut + 'a,
+        Fut: Future<Output = Result<T>> + 'a,
+        R: Fn(Server, Instant) -> RFut + 'a,
+        RFut: Future<Output = ProbeOutcome<T>> + 'a,
+    {
         let saved_addresses: Vec<ServerAddress> = servers
             .iter()
             .map(|server| server.address.clone())
@@ -117,7 +168,6 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
             FuturesUnordered::new();
 
         if local_mode != LocalDiscovery::None {
-            let query = Arc::clone(&query);
             pending.push((0, "local".to_owned()));
             futures.push(Box::pin(async move {
                 let outcome = match timeout_at(deadline, local_probe(&saved_addresses)).await {
@@ -145,7 +195,7 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
                                 name: "local".to_owned(),
                                 address,
                             };
-                            match query(server.clone(), ctrl, deadline).await {
+                            match local_query(server.clone(), ctrl, deadline).await {
                                 Ok(value) => ProbeOutcome::Connected { server, value },
                                 Err(error) => ProbeOutcome::Failed {
                                     server: Some(server),
@@ -162,25 +212,10 @@ impl<'a, T: 'a> DiscoveryStream<'a, T> {
         for (idx, server) in servers.into_iter().enumerate() {
             let slot = idx + 1;
             let name = clean_one_line(&server.name);
-            let query = Arc::clone(&query);
             pending.push((slot, name));
+            let fut = server_runner(server, deadline);
             futures.push(Box::pin(async move {
-                let outcome = match timeout_at(deadline, Control::connect(&server.address, None))
-                    .await
-                    .context(timeout_context)
-                {
-                    Ok(Ok((ctrl, _events))) => match query(server.clone(), ctrl, deadline).await {
-                        Ok(value) => ProbeOutcome::Connected { server, value },
-                        Err(error) => ProbeOutcome::Failed {
-                            server: Some(server),
-                            error,
-                        },
-                    },
-                    Ok(Err(error)) | Err(error) => ProbeOutcome::Failed {
-                        server: Some(server),
-                        error,
-                    },
-                };
+                let outcome = fut.await;
                 DiscoveryEvent { slot, outcome }
             }));
         }
