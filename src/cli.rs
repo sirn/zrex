@@ -87,7 +87,7 @@ Picker Controls (zrex pick):
   Ctrl-U                  Clear the current input
   Ctrl-A / Ctrl-E         Move cursor to start or end of input (or Home/End)
   Alt-Left / Alt-Right    Move by word (also Ctrl-Left/Right, Alt-B/F)
-  Esc                     Leave prompt, agents/forwards view, or quit
+  Esc                     Leave prompt, agents view, forwards dialog, or quit
   Ctrl-C, Ctrl-\\          Quit immediately (uses configured detach key)
 
 While Attached:

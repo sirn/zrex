@@ -46,7 +46,11 @@ pub(super) fn update_key(app: &mut App, key: KeyEvent, effects: &mut Vec<Effect>
     // acts on it.
     let is_dialog = matches!(
         app.mode,
-        Mode::NewSession { .. } | Mode::NewWindow { .. } | Mode::Rename { .. } | Mode::Kill { .. }
+        Mode::NewSession { .. }
+            | Mode::NewWindow { .. }
+            | Mode::Rename { .. }
+            | Mode::Kill { .. }
+            | Mode::Forwards(_)
     );
     if is_dialog && app.dialog_hidden && code != KeyCode::Esc {
         return dismissed;

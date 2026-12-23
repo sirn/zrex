@@ -120,7 +120,7 @@ pub(super) enum ForwardsMsg {
     },
 }
 
-/// What the forwards tab lists, as it was last fetched.
+/// What the forwards dialog lists, as it was last fetched.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ForwardsList {
     pub(super) entries: Vec<ForwardEntry>,
@@ -133,7 +133,7 @@ pub(super) struct ForwardsList {
 pub(super) struct ForwardOutcome {
     /// `None` when the new list speaks for itself.
     pub(super) feedback: Option<Feedback>,
-    /// `None` when the action did not fetch the tab's lists again.
+    /// `None` when the action did not fetch the dialog's lists again.
     pub(super) loaded: Option<ForwardsList>,
     pub(super) closed: Vec<String>,
     pub(super) active: usize,
@@ -617,7 +617,7 @@ impl App {
     fn begin_effect(&mut self, effect: &Effect) {
         match effect {
             Effect::Manage(op) => manage::begin_manage(self, op),
-            Effect::OpenForwards(target) => forwards::open_forwards_tab(self, target),
+            Effect::OpenForwards(target) => forwards::open_forwards_modal(self, target),
             Effect::Forward(action) => forwards::begin_forwards_action(self, action),
             _ => {}
         }
@@ -643,8 +643,8 @@ impl App {
                 }
             }
             Mode::Forwards(view) => {
-                if let Some(forwards) = &listing.forwards {
-                    view.first = forwards.first;
+                if let Some(dialog) = &listing.dialog {
+                    view.first = dialog.first;
                 }
             }
             Mode::Attach => {}
@@ -2011,6 +2011,66 @@ mod tests {
                 "Ctrl-{key}: {text:#?}"
             );
         }
+    }
+
+    #[test]
+    fn forwards_modal_keys_wait_while_the_frame_has_no_room() {
+        use crate::session::ListeningPort;
+
+        let (targets, sessions, servers) = sample_fixture();
+        let mut state = App::new(targets, sessions, servers);
+        let mut view = ForwardsView::new(
+            0,
+            "local".to_owned(),
+            "session:1".to_owned(),
+            "work".to_owned(),
+            Some("block:1".to_owned()),
+        );
+        let ports = [5000, 5001]
+            .map(|port| ListeningPort {
+                port,
+                address: "127.0.0.1".to_owned(),
+                protocol: "tcp".to_owned(),
+                pid: None,
+                process_label: None,
+            })
+            .to_vec();
+        view.apply_loaded(Vec::new(), ports, None);
+        state.mode = Mode::Forwards(Box::new(view));
+
+        render_text(&mut state, 23, 2);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        assert_eq!(
+            send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+            vec![]
+        );
+        let Mode::Forwards(view) = &state.mode else {
+            panic!("the forwards modal is open");
+        };
+        assert_eq!(view.selected, 0);
+
+        // Once the frame has room, the same keys act.
+        render_text(&mut state, 80, 30);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Down, KeyModifiers::NONE),
+            vec![]
+        );
+        let effects = send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        let [Effect::Forward(ForwardsAction::ForwardPort { port, .. })] = effects.as_slice() else {
+            panic!("Enter should forward the selected port: {effects:?}");
+        };
+        assert_eq!(port.port, 5001);
+
+        // Esc still closes the modal when the frame has no room for it.
+        render_text(&mut state, 23, 2);
+        assert_eq!(
+            send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE),
+            vec![]
+        );
+        assert!(matches!(state.mode, Mode::Attach));
     }
 
     /// The agents tab orders agents differently in each layout.
