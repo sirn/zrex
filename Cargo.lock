@@ -2203,7 +2203,9 @@ dependencies = [
  "crossterm",
  "futures-util",
  "fuzzy-matcher",
+ "libc",
  "ratatui",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2211,4 +2213,5 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "unicode-width",
+ "webpki-roots 1.0.11",
 ]

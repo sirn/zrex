@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use tokio::time::{Duration, Instant, timeout_at};
 
-use super::app::{App, Feedback, ManageResult};
+use super::app::{Feedback, ManageResult};
 use super::model::ManageTarget;
 use super::{ServerDiscovery, discover_with_control, format_prefixed_error, missing_views_warning};
 use crate::config::{DISCOVERY_TIME, Server};
@@ -9,24 +9,15 @@ use crate::rex::{control::Control, proto::ApiError};
 use crate::session;
 use crate::text::clean_one_line;
 
-pub(super) async fn run_manage_op(app: &App, op: ManageOp) -> ManageResult {
+pub(super) async fn run_manage_op(
+    server: Server,
+    server_index: usize,
+    op: ManageOp,
+) -> ManageResult {
     let ok_msg = op.ok_message();
     let err_prefix = op.err_prefix();
-    let server_index = op.target().server_index;
-    let applied = apply_manage(
-        &app.servers[server_index],
-        op,
-        Instant::now() + DISCOVERY_TIME,
-        DISCOVERY_TIME,
-    )
-    .await;
-    finish_manage(
-        &app.servers[server_index],
-        server_index,
-        applied,
-        ok_msg,
-        &err_prefix,
-    )
+    let applied = apply_manage(&server, op, Instant::now() + DISCOVERY_TIME, DISCOVERY_TIME).await;
+    finish_manage(&server, server_index, applied, ok_msg, &err_prefix)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,7 +27,7 @@ pub(super) enum ManageOp {
 }
 
 impl ManageOp {
-    fn target(&self) -> &ManageTarget {
+    pub(super) fn target(&self) -> &ManageTarget {
         match self {
             Self::Rename { target, .. } | Self::Kill { target } => target,
         }
@@ -172,7 +163,7 @@ fn finish_manage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::picker::app::Msg;
+    use crate::picker::app::{App, Msg};
     use crate::picker::model::{ManageScope, SessionChoice, test_target};
     use futures_util::StreamExt;
     use serde_json::{Value, json};

@@ -24,6 +24,7 @@ use crate::rex::proto::ApiError;
 use crate::rex::{BlockRef, ServerAddress};
 use crate::session;
 use crate::text::clean_one_line;
+use unicode_width::UnicodeWidthStr;
 
 pub async fn run(server_config: &ServerConfig, cmd: ForwardCommand) -> Result<ExitCode> {
     match cmd {
@@ -90,19 +91,25 @@ async fn run_new(
         env_session.as_deref(),
     )
     .await?;
-    drop(ctrl);
-    drop(events);
 
-    run_foreground(addr, session_id, requests, verbose, |started| {
-        if verbose {
-            for fwd in started {
-                eprintln!(
-                    "forwarding {} -> {} ({})",
-                    fwd.bound_listen, fwd.connect_display, fwd.block_id
-                );
+    run_foreground(
+        addr,
+        ctrl,
+        events,
+        session_id,
+        requests,
+        verbose,
+        |started| {
+            if verbose {
+                for fwd in started {
+                    eprintln!(
+                        "forwarding {} -> {} ({})",
+                        fwd.bound_listen, fwd.connect_display, fwd.block_id
+                    );
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -194,9 +201,6 @@ async fn run_open(
         }
     };
 
-    drop(ctrl);
-    drop(events);
-
     let bind_host = spec::normalize_bind_address(bind.as_deref().unwrap_or("127.0.0.1"));
     let (listen_port, prefer_fallback) = match port {
         Some(explicit) => (explicit, false),
@@ -219,28 +223,36 @@ async fn run_open(
         ForwardRequest::Spec(forward_spec)
     };
 
-    run_foreground(addr, session_id, vec![request], false, |started| {
-        if let Some(first) = started.first() {
-            let url = match split_bound_host_port(&first.bound_listen) {
-                Some((bound_host, bound_port)) => {
-                    let display_host = match bound_host.as_str() {
-                        "0.0.0.0" => "127.0.0.1",
-                        "::" => "::1",
-                        other => other,
-                    };
-                    spec::rewrite_url(&effective_target, display_host, bound_port)
-                }
-                None => first.bound_listen.clone(),
-            };
-            println!("{url}");
-            if !url_only && (url.starts_with("http://") || url.starts_with("https://")) {
-                let browser_env = env::var("BROWSER").ok();
-                if let Err(err) = browser::open_url(&url, browser_env.as_deref()) {
-                    eprintln!("zrex forward open: {err:#}");
+    run_foreground(
+        addr,
+        ctrl,
+        events,
+        session_id,
+        vec![request],
+        false,
+        |started| {
+            if let Some(first) = started.first() {
+                let url = match split_bound_host_port(&first.bound_listen) {
+                    Some((bound_host, bound_port)) => {
+                        let display_host = match bound_host.as_str() {
+                            "0.0.0.0" => "127.0.0.1",
+                            "::" => "::1",
+                            other => other,
+                        };
+                        spec::rewrite_url(&effective_target, display_host, bound_port)
+                    }
+                    None => first.bound_listen.clone(),
+                };
+                println!("{url}");
+                if !url_only && (url.starts_with("http://") || url.starts_with("https://")) {
+                    let browser_env = env::var("BROWSER").ok();
+                    if let Err(err) = browser::open_url(&url, browser_env.as_deref()) {
+                        eprintln!("zrex forward open: {err:#}");
+                    }
                 }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -269,8 +281,6 @@ async fn run_share(
         env_session.as_deref(),
     )
     .await?;
-    drop(ctrl);
-    drop(events);
 
     let wildcard_bind = bind.as_deref().map(str::trim) == Some("*");
     let bind_host = spec::normalize_bind_address(bind.as_deref().unwrap_or("127.0.0.1"));
@@ -291,6 +301,8 @@ async fn run_share(
 
     run_foreground(
         addr,
+        ctrl,
+        events,
         session_id,
         vec![ForwardRequest::Spec(forward_spec)],
         false,
@@ -343,11 +355,11 @@ async fn run_ssh_agent(
         env_session.as_deref(),
     )
     .await?;
-    drop(ctrl);
-    drop(events);
 
     run_foreground(
         addr,
+        ctrl,
+        events,
         session_id,
         vec![ForwardRequest::SshAgent { socket_path }],
         false,
@@ -786,7 +798,7 @@ fn format_list_table(entries: &[ForwardEntry], multi_server: bool, short: bool) 
     let mut widths = vec![0usize; col_count];
     for row in &rows {
         for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
+            widths[idx] = widths[idx].max(cell.width());
         }
     }
 
@@ -800,7 +812,7 @@ fn format_list_table(entries: &[ForwardEntry], multi_server: bool, short: bool) 
                 if idx + 1 == col_count {
                     line.push_str(&cell);
                 } else {
-                    let pad = widths[idx].saturating_sub(cell.chars().count());
+                    let pad = widths[idx].saturating_sub(cell.width());
                     line.push_str(&cell);
                     for _ in 0..pad {
                         line.push(' ');
@@ -1293,6 +1305,53 @@ mod tests {
                 ("session:2".to_owned(), "block:bbb2222222".to_owned()),
                 ("session:2".to_owned(), "block:ccc2222222".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn format_list_table_aligns_wide_cjk_columns() {
+        let entries = vec![
+            ForwardEntry {
+                server: None,
+                session_id: "session:1".to_owned(),
+                session_label: "開発".to_owned(),
+                block_id: "block:aaa1111111".to_owned(),
+                state: ForwardState::Active,
+                flavor: crate::session::TunnelFlavor::Dial,
+                ssh_agent: false,
+                client: None,
+                listen: Some("127.0.0.1:8080".to_owned()),
+                connect: Some("127.0.0.1:3000".to_owned()),
+                connections: 0,
+                owned_locally: false,
+            },
+            ForwardEntry {
+                server: None,
+                session_id: "session:2".to_owned(),
+                session_label: "SESSION".to_owned(),
+                block_id: "block:bbb2222222".to_owned(),
+                state: ForwardState::Active,
+                flavor: crate::session::TunnelFlavor::Dial,
+                ssh_agent: false,
+                client: None,
+                listen: Some("127.0.0.1:8081".to_owned()),
+                connect: Some("127.0.0.1:3001".to_owned()),
+                connections: 0,
+                owned_locally: false,
+            },
+        ];
+        let table = format_list_table(&entries, false, false);
+        let lines: Vec<&str> = table.lines().collect();
+        // "開発" has width 4, "SESSION" has width 7, so "開発" gets 3 spaces (width 7 total).
+        assert!(
+            lines[1].starts_with("開発     active"),
+            "got {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("SESSION  active"),
+            "got {:?}",
+            lines[2]
         );
     }
 }

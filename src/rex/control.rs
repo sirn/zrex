@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use super::proto::{self, Incoming};
 use super::transport::{DEFAULT_LOOPBACK_ADDR, local_socket_candidates};
@@ -26,6 +26,10 @@ pub const SUBPROTOCOL: &str = "rex.control.v1";
 /// attach or CLI commands indefinitely.
 pub const CALL_TIME: Duration = CONNECT_TIME;
 
+const CONTROL_OUT_CAPACITY: usize = 2048;
+const CONTROL_EVENTS_CAPACITY: usize = 1024;
+const CONTROL_FLUSH_BATCH: usize = 64;
+
 #[derive(Debug)]
 pub struct CallTimeout(pub String);
 
@@ -37,13 +41,54 @@ impl fmt::Display for CallTimeout {
 
 impl std::error::Error for CallTimeout {}
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+#[derive(Debug)]
+pub struct UnsupportedRevision {
+    pub server: u64,
+    pub min: u64,
+}
+
+impl fmt::Display for UnsupportedRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the server speaks API revision {}, and zrex needs at least {}",
+            self.server, self.min
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedRevision {}
+
+#[derive(Debug)]
+pub struct HandshakeRejected(pub String);
+
+impl fmt::Display for HandshakeRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HandshakeRejected {}
+
+struct PendingState {
+    closed: Option<String>,
+    waiters: HashMap<String, oneshot::Sender<Result<Value>>>,
+}
+
+type Pending = Arc<Mutex<PendingState>>;
+
+fn new_pending() -> Pending {
+    Arc::new(Mutex::new(PendingState {
+        closed: None,
+        waiters: HashMap::new(),
+    }))
+}
 
 pub struct Control {
-    out: mpsc::UnboundedSender<Message>,
+    out: mpsc::Sender<Message>,
     pending: Pending,
-    alive: Arc<AtomicBool>,
     reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
     next_id: u64,
     pub reconnect_token: Option<String>,
     client_id: Option<String>,
@@ -51,7 +96,7 @@ pub struct Control {
     api_revision: u64,
 }
 
-pub type Events = mpsc::UnboundedReceiver<(String, Value)>;
+pub type Events = mpsc::Receiver<(String, Value)>;
 
 pub struct PendingCall {
     method: String,
@@ -67,8 +112,15 @@ impl PendingCall {
             method: method.to_owned(),
             id: None,
             rx: Some(rx),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: new_pending(),
         }
+    }
+
+    pub async fn wait_pending(&mut self) -> Result<Value> {
+        let rx = self.rx.as_mut().expect("PendingCall already completed");
+        let received = rx.await;
+        self.id = None;
+        received.map_err(|_| anyhow!("the control connection ended during {}", self.method))?
     }
 
     pub async fn finish(self) -> Result<Value> {
@@ -85,7 +137,7 @@ impl PendingCall {
             }
             Err(_) => {
                 if let Some(id) = self.id.take() {
-                    self.pending.lock().unwrap().remove(&id);
+                    self.pending.lock().unwrap().waiters.remove(&id);
                 }
                 Err(anyhow::Error::new(CallTimeout(format!(
                     "the server did not answer {} within {}",
@@ -106,7 +158,7 @@ impl PendingCall {
             }
             Err(_) => {
                 if let Some(id) = self.id.take() {
-                    self.pending.lock().unwrap().remove(&id);
+                    self.pending.lock().unwrap().waiters.remove(&id);
                 }
                 Err(anyhow::Error::new(CallTimeout(format!(
                     "the server did not answer {} before deadline",
@@ -129,16 +181,15 @@ pub fn parse_data_ticket(reply: &Value) -> Result<String> {
 impl Drop for PendingCall {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap().waiters.remove(&id);
         }
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        // Release the reader's pong sender so the writer can finish after
-        // draining queued messages, even if the server leaves its socket open.
         self.reader.abort();
+        self.writer.abort();
     }
 }
 
@@ -213,21 +264,33 @@ impl Control {
             })??;
 
         let Some(message) = frame_with_timeout(&mut socket, "a welcome", timeout).await? else {
-            bail!("the server closed the connection before the welcome");
+            return Err(HandshakeRejected(
+                "the server closed the connection before the welcome".to_owned(),
+            )
+            .into());
         };
         let text = match message {
             Message::Text(text) => text,
-            other => bail!("the server sent {other:?} instead of a welcome"),
+            other => {
+                return Err(HandshakeRejected(format!(
+                    "the server sent {other:?} instead of a welcome"
+                ))
+                .into());
+            }
         };
         let Incoming::Welcome(welcome) = serde_json::from_str::<Incoming>(&text)? else {
-            bail!("the server's first message was not a welcome");
+            return Err(HandshakeRejected(
+                "the server's first message was not a welcome".to_owned(),
+            )
+            .into());
         };
         let revision = welcome.api_revision.unwrap_or(0);
         if revision < proto::API_MIN_REVISION {
-            bail!(
-                "the server speaks API revision {revision}, and zrex needs at least {}",
-                proto::API_MIN_REVISION
-            );
+            return Err(UnsupportedRevision {
+                server: revision,
+                min: proto::API_MIN_REVISION,
+            }
+            .into());
         }
         let client_id = welcome.client.as_ref().and_then(|client| client.id.clone());
         let reconnect_token = welcome
@@ -237,54 +300,82 @@ impl Control {
             .filter(|token| !token.is_empty());
 
         let (mut sink, mut stream) = socket.split();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let alive = Arc::new(AtomicBool::new(true));
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let pending = new_pending();
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(CONTROL_OUT_CAPACITY);
+        let (events_tx, events_rx) = mpsc::channel(CONTROL_EVENTS_CAPACITY);
+        let pong_slot: Arc<Mutex<Option<Bytes>>> = Arc::new(Mutex::new(None));
+        let pong_notify = Arc::new(Notify::new());
 
         let writer_pending = Arc::clone(&pending);
-        let writer_alive = Arc::clone(&alive);
-        tokio::spawn(async move {
-            while let Some(first) = out_rx.recv().await {
-                if sink.feed(first).await.is_err() {
-                    mark_dead_and_fail(
-                        &writer_alive,
-                        &writer_pending,
-                        "the control connection closed",
-                    );
+        let writer_pong_slot = Arc::clone(&pong_slot);
+        let writer_pong_notify = Arc::clone(&pong_notify);
+        let writer = tokio::spawn(async move {
+            loop {
+                let first = tokio::select! {
+                    maybe_msg = out_rx.recv() => {
+                        match maybe_msg {
+                            Some(msg) => Some(msg),
+                            None => {
+                                if let Some(data) = writer_pong_slot.lock().unwrap().take() {
+                                    Some(Message::Pong(data))
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    () = writer_pong_notify.notified() => {
+                        writer_pong_slot.lock().unwrap().take().map(Message::Pong)
+                    }
+                };
+                let Some(first) = first else {
+                    continue;
+                };
+                if !feed_with_timeout(&mut sink, first).await {
+                    mark_dead_and_fail(&writer_pending, "the control connection closed");
                     break;
                 }
-                while let Ok(next) = out_rx.try_recv() {
-                    if sink.feed(next).await.is_err() {
-                        mark_dead_and_fail(
-                            &writer_alive,
-                            &writer_pending,
-                            "the control connection closed",
-                        );
-                        return;
+                let mut batched = 1usize;
+                let maybe_pong = writer_pong_slot.lock().unwrap().take();
+                if let Some(pong) = maybe_pong {
+                    if !feed_with_timeout(&mut sink, Message::Pong(pong)).await {
+                        mark_dead_and_fail(&writer_pending, "the control connection closed");
+                        break;
+                    }
+                    batched += 1;
+                }
+                while batched < CONTROL_FLUSH_BATCH {
+                    match out_rx.try_recv() {
+                        Ok(next) => {
+                            if !feed_with_timeout(&mut sink, next).await {
+                                mark_dead_and_fail(
+                                    &writer_pending,
+                                    "the control connection closed",
+                                );
+                                return;
+                            }
+                            batched += 1;
+                        }
+                        Err(_) => break,
                     }
                 }
-                if sink.flush().await.is_err() {
-                    mark_dead_and_fail(
-                        &writer_alive,
-                        &writer_pending,
-                        "the control connection closed",
-                    );
+                if !flush_with_timeout(&mut sink).await {
+                    mark_dead_and_fail(&writer_pending, "the control connection closed");
                     break;
                 }
             }
         });
 
         let reader_pending = Arc::clone(&pending);
-        let reader_alive = Arc::clone(&alive);
-        let pong_tx = out_tx.clone();
+        let reader_pong_slot = Arc::clone(&pong_slot);
+        let reader_pong_notify = Arc::clone(&pong_notify);
         let reader = tokio::spawn(async move {
-            let _mark = MarkDead(Arc::clone(&reader_alive));
+            let _mark = MarkDead(Arc::clone(&reader_pending));
             while let Some(message) = stream.next().await {
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
-                        mark_dead_and_fail(&reader_alive, &reader_pending, &error.to_string());
+                        mark_dead_and_fail(&reader_pending, &error.to_string());
                         break;
                     }
                 };
@@ -292,15 +383,12 @@ impl Control {
                     Message::Text(text) => serde_json::from_str::<Incoming>(&text).ok(),
                     Message::Binary(bytes) => serde_json::from_slice::<Incoming>(&bytes).ok(),
                     Message::Ping(data) => {
-                        let _ = pong_tx.send(Message::Pong(data));
+                        *reader_pong_slot.lock().unwrap() = Some(data);
+                        reader_pong_notify.notify_one();
                         None
                     }
                     Message::Close(_) => {
-                        mark_dead_and_fail(
-                            &reader_alive,
-                            &reader_pending,
-                            "the server closed the connection",
-                        );
+                        mark_dead_and_fail(&reader_pending, "the server closed the connection");
                         break;
                     }
                     _ => None,
@@ -309,7 +397,7 @@ impl Control {
                     Some(Incoming::Response {
                         id, payload, error, ..
                     }) => {
-                        let waiter = reader_pending.lock().unwrap().remove(&id);
+                        let waiter = reader_pending.lock().unwrap().waiters.remove(&id);
                         if let Some(waiter) = waiter {
                             let result = match error {
                                 Some(error) => Err(anyhow::Error::new(error)),
@@ -320,25 +408,22 @@ impl Control {
                     }
                     Some(Incoming::Event { payload }) => {
                         if let Some(event) = proto::unwrap_event(&payload) {
-                            let _ = events_tx.send(event);
+                            // Never block the reader task on an unread event channel.
+                            let _ = events_tx.try_send(event);
                         }
                     }
                     Some(Incoming::Welcome(_)) | Some(Incoming::Unknown) | None => {}
                 }
             }
-            mark_dead_and_fail(
-                &reader_alive,
-                &reader_pending,
-                "the control connection ended",
-            );
+            mark_dead_and_fail(&reader_pending, "the control connection ended");
         });
 
         Ok((
             Self {
                 out: out_tx,
                 pending,
-                alive,
                 reader,
+                writer,
                 next_id: 0,
                 reconnect_token,
                 client_id,
@@ -358,28 +443,9 @@ impl Control {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let (id, rx) = self.start_call_with_id(method, payload)?;
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(received) => {
-                received.map_err(|_| anyhow!("the control connection ended during {method}"))?
-            }
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(anyhow::Error::new(CallTimeout(format!(
-                    "the server did not answer {method} within {}",
-                    format_timeout(timeout)
-                ))))
-            }
-        }
-    }
-
-    pub fn start_call(
-        &mut self,
-        method: &str,
-        payload: Value,
-    ) -> Result<oneshot::Receiver<Result<Value>>> {
-        let (_, rx) = self.start_call_with_id(method, payload)?;
-        Ok(rx)
+        self.start_call_guarded(method, payload)?
+            .wait(timeout)
+            .await
     }
 
     pub fn start_call_guarded(&mut self, method: &str, payload: Value) -> Result<PendingCall> {
@@ -427,14 +493,30 @@ impl Control {
         method: &str,
         payload: Value,
     ) -> Result<(String, oneshot::Receiver<Result<Value>>)> {
-        let id = self.next_request_id()?;
+        let next_id = self.next_id + 1;
+        let id = next_id.to_string();
+        let message = serde_json::to_string(&proto::request(&id, method, payload))?;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), tx);
-        if let Err(error) = self.send_request(&id, method, payload) {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(error);
+        let mut state = self.pending.lock().unwrap();
+        if let Some(reason) = &state.closed {
+            bail!("{reason}");
         }
-        Ok((id, rx))
+        match self.out.try_send(Message::text(message)) {
+            Ok(()) => {
+                self.next_id = next_id;
+                state.waiters.insert(id.clone(), tx);
+                Ok((id, rx))
+            }
+            Err(TrySendError::Closed(_)) => {
+                state
+                    .closed
+                    .get_or_insert_with(|| "the control connection is closed".to_owned());
+                bail!("the control connection is closed");
+            }
+            Err(TrySendError::Full(_)) => {
+                bail!("the control send queue is full");
+            }
+        }
     }
 
     /// Fire-and-forget send, for methods whose answer nobody reads, such as
@@ -442,35 +524,35 @@ impl Control {
     /// `com.superlogical.terminal.write` run concurrently on the server and must
     /// use `start_write` instead so writes stay ordered.
     pub fn post(&mut self, method: &str, payload: Value) -> Result<()> {
-        let id = self.next_request_id()?;
-        self.send_request(&id, method, payload)
-    }
-
-    fn next_request_id(&mut self) -> Result<String> {
-        if !self.alive.load(Ordering::SeqCst) {
-            bail!("the control connection is closed");
+        let next_id = self.next_id + 1;
+        let id = next_id.to_string();
+        let message = serde_json::to_string(&proto::request(&id, method, payload))?;
+        let mut state = self.pending.lock().unwrap();
+        if let Some(reason) = &state.closed {
+            bail!("{reason}");
         }
-        self.next_id += 1;
-        Ok(self.next_id.to_string())
+        match self.out.try_send(Message::text(message)) {
+            Ok(()) => {
+                self.next_id = next_id;
+                Ok(())
+            }
+            Err(TrySendError::Closed(_)) => {
+                state
+                    .closed
+                    .get_or_insert_with(|| "the control connection is closed".to_owned());
+                bail!("the control connection is closed");
+            }
+            Err(TrySendError::Full(_)) => {
+                bail!("the control send queue is full");
+            }
+        }
     }
 
-    fn send_request(&self, id: &str, method: &str, payload: Value) -> Result<()> {
-        let message = serde_json::to_string(&proto::request(id, method, payload))?;
-        self.out.send(Message::text(message)).map_err(|_| {
-            self.alive.store(false, Ordering::SeqCst);
-            anyhow!("the control connection is closed")
-        })
-    }
-
-    /// Starts a `com.superlogical.terminal.write` call and returns its reply
-    /// channel. Rex runs block methods concurrently, so callers must wait for
-    /// this reply before sending the next write to preserve input ordering.
-    pub fn start_write(
-        &mut self,
-        block: BlockRef<'_>,
-        data: &str,
-    ) -> Result<oneshot::Receiver<Result<Value>>> {
-        self.start_call(
+    /// Starts a `com.superlogical.terminal.write` call and returns its guarded
+    /// reply handle. Rex runs block methods concurrently, so callers must wait
+    /// for this reply before sending the next write to preserve input ordering.
+    pub fn start_write(&mut self, block: BlockRef<'_>, data: &str) -> Result<PendingCall> {
+        self.start_call_guarded(
             "com.superlogical.terminal.write",
             serde_json::json!({
                 "session_id": block.session_id,
@@ -492,7 +574,7 @@ impl Control {
     }
 
     pub fn is_lost(&self) -> bool {
-        !self.alive.load(Ordering::SeqCst)
+        self.pending.lock().unwrap().closed.is_some()
     }
 
     pub fn client_id(&self) -> Option<&str> {
@@ -505,19 +587,40 @@ impl Control {
     }
 }
 
+async fn feed_with_timeout(
+    sink: &mut futures_util::stream::SplitSink<Socket, Message>,
+    message: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(CALL_TIME, sink.feed(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn flush_with_timeout(sink: &mut futures_util::stream::SplitSink<Socket, Message>) -> bool {
+    matches!(
+        tokio::time::timeout(CALL_TIME, sink.flush()).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Marks the connection dead when the reader task stops, so that calls fail
 /// instead of waiting for a response that cannot come.
-struct MarkDead(Arc<AtomicBool>);
+struct MarkDead(Pending);
 
 impl Drop for MarkDead {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        mark_dead_and_fail(&self.0, "the control connection ended");
     }
 }
 
-fn mark_dead_and_fail(alive: &AtomicBool, pending: &Pending, reason: &str) {
-    alive.store(false, Ordering::SeqCst);
-    for (_, waiter) in pending.lock().unwrap().drain() {
+fn mark_dead_and_fail(pending: &Pending, reason: &str) {
+    let waiters: Vec<_> = {
+        let mut state = pending.lock().unwrap();
+        state.closed.get_or_insert_with(|| reason.to_owned());
+        state.waiters.drain().collect()
+    };
+    for (_, waiter) in waiters {
         let _ = waiter.send(Err(anyhow!("{reason}")));
     }
 }
@@ -638,7 +741,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<CallTimeout>().is_some());
-        assert!(ctrl.pending.lock().unwrap().is_empty());
+        assert!(ctrl.pending.lock().unwrap().waiters.is_empty());
     }
 
     #[tokio::test]
@@ -721,6 +824,35 @@ mod tests {
             .await
             .err()
             .unwrap();
+        assert!(err.downcast_ref::<UnsupportedRevision>().is_some());
         assert!(err.to_string().contains("API revision 7"));
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_call_removes_waiter_and_closed_call_fails_cleanly() {
+        let (listener, server) = bind_tcp().await;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_ws(stream).await;
+            handshake_control(&mut ws, None).await.unwrap();
+            let _ = ws.next().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let (mut ctrl, _events) = Control::connect(&server, None).await.unwrap();
+        let pending = ctrl
+            .start_call_guarded("server.version", Value::Null)
+            .unwrap();
+        assert_eq!(ctrl.pending.lock().unwrap().waiters.len(), 1);
+        drop(pending);
+        assert!(ctrl.pending.lock().unwrap().waiters.is_empty());
+
+        mark_dead_and_fail(&ctrl.pending, "connection lost");
+        let err = ctrl
+            .start_call_guarded("server.version", Value::Null)
+            .err()
+            .expect("expected closed error");
+        assert!(err.to_string().contains("connection lost"));
+        assert!(ctrl.pending.lock().unwrap().waiters.is_empty());
     }
 }

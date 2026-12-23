@@ -1,18 +1,17 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::forward::spec::{Direction, Endpoint, ForwardSpec, format_host_port};
 use crate::forward::tunnel::{ForwardEntry, ForwardRequest};
+use crate::fs_util;
 
 const STORE_VERSION: u32 = 1;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -177,17 +176,20 @@ impl ForwardLock {
 
     pub fn try_acquire_at(path: &Path) -> Result<Option<Self>> {
         ensure_parent_dir(path)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
             .open(path)
             .with_context(|| format!("could not open forward lock {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
@@ -314,35 +316,7 @@ impl ForwardStore {
         let mut bytes = serde_json::to_vec_pretty(&payload)?;
         bytes.push(b'\n');
 
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".forwards.{}.{seq}.tmp", std::process::id()));
-        let write_result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp_path)
-                .with_context(|| format!("could not create {}", temp_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temp_path, path).with_context(|| {
-                format!(
-                    "could not replace {} with {}",
-                    path.display(),
-                    temp_path.display()
-                )
-            })?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        write_result
+        fs_util::write_file_atomic(path, &bytes, Some(0o600))
     }
 }
 
@@ -358,13 +332,7 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+        fs_util::ensure_private_dir(parent)?;
     }
     Ok(())
 }
@@ -374,6 +342,9 @@ mod tests {
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!(
             "zrex-forward-store-{label}-{}-{seq}",

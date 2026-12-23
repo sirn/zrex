@@ -482,7 +482,7 @@ pub(super) struct App {
     /// The number of the newest discovery pass.
     pub(super) discovery_epoch: u64,
     /// The newest pass shows no progress and hides its failures.
-    discovery_silent: bool,
+    pub(super) discovery_silent: bool,
     /// The newest pass has not finished.
     pub(super) discovering: bool,
     /// True until the first pass ends or the user acts on its results.

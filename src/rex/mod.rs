@@ -46,7 +46,7 @@ impl<'a> BlockRef<'a> {
 }
 
 pub fn random_conn_ref() -> String {
-    let bytes = random_bytes_16();
+    let bytes = random_bytes::<16>();
     let mut out = String::with_capacity(5 + 26);
     out.push_str("conn:");
     encode_base32_upper(&bytes, &mut out);
@@ -72,45 +72,33 @@ fn encode_base32_upper(bytes: &[u8], out: &mut String) {
     }
 }
 
-fn random_bytes_16() -> [u8; 16] {
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 16];
-            if file.read_exact(&mut buf).is_ok() {
-                return buf;
-            }
-        }
-    }
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    use std::sync::OnceLock;
 
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher as _, Hasher as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::SystemTime;
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = std::process::id();
-
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(seq);
-    h1.write_u128(nanos);
-    h1.write_u32(pid);
-    let a = h1.finish();
-
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u64(a);
-    h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let b = h2.finish();
-
-    let mut buf = [0u8; 16];
-    buf[..8].copy_from_slice(&a.to_le_bytes());
-    buf[8..].copy_from_slice(&b.to_le_bytes());
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
+    let mut buf = [0u8; N];
+    RNG.get_or_init(SystemRandom::new)
+        .fill(&mut buf)
+        .expect("OS CSPRNG failed");
     buf
+}
+
+pub(crate) fn random_hex(byte_len: usize) -> String {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    use std::fmt::Write as _;
+    use std::sync::OnceLock;
+
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
+    let mut buf = vec![0u8; byte_len];
+    RNG.get_or_init(SystemRandom::new)
+        .fill(&mut buf)
+        .expect("OS CSPRNG failed");
+    let mut out = String::with_capacity(byte_len * 2);
+    for byte in buf {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 pub(super) fn format_timeout(timeout: Duration) -> String {

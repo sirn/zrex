@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -277,6 +277,8 @@ impl TunnelLease {
 struct SshPool {
     ssh_bin: OsString,
     slots: Mutex<HashMap<SshAddress, Arc<AsyncMutex<Option<Tunnel>>>>>,
+    shutting_down: AtomicBool,
+    live_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl SshPool {
@@ -284,6 +286,8 @@ impl SshPool {
         Self {
             ssh_bin,
             slots: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
+            live_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -322,8 +326,14 @@ impl SshPool {
     }
 
     async fn ensure_tunnel(&self, addr: &SshAddress, timeout: Duration) -> Result<TunnelLease> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("SSH pool is shutting down");
+        }
         let slot = {
             let mut map = self.slots.lock().unwrap();
+            if self.shutting_down.load(Ordering::Acquire) {
+                bail!("SSH pool is shutting down");
+            }
             Arc::clone(
                 map.entry(addr.clone())
                     .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
@@ -331,6 +341,9 @@ impl SshPool {
         };
 
         let mut guard = slot.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("SSH pool is shutting down");
+        }
         if let Some(tunnel) = guard.as_mut() {
             if tunnel.is_alive() {
                 return Ok(TunnelLease {
@@ -343,7 +356,14 @@ impl SshPool {
             *guard = None;
         }
 
-        let tunnel = start_tunnel(&self.ssh_bin, addr, timeout).await?;
+        let tunnel = start_tunnel(
+            &self.ssh_bin,
+            addr,
+            timeout,
+            &self.shutting_down,
+            &self.live_pids,
+        )
+        .await?;
         let lease = TunnelLease {
             id: tunnel.id,
             local_socket: tunnel.local_socket.clone(),
@@ -368,16 +388,69 @@ impl SshPool {
     }
 
     fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let slots: Vec<_> = {
             let mut map = self.slots.lock().unwrap();
             map.drain().map(|(_, slot)| slot).collect()
         };
         for slot in slots {
             if let Ok(mut guard) = slot.try_lock()
-                && let Some(mut tunnel) = guard.take()
+                && let Some(tunnel) = guard.take()
             {
-                let _ = tunnel.child.start_kill();
+                drop(tunnel);
             }
+        }
+        let pids: Vec<u32> = self.live_pids.lock().unwrap().drain().collect();
+        #[cfg(unix)]
+        for pid in pids {
+            if let Ok(pid) = libc::pid_t::try_from(pid)
+                && pid > 0
+            {
+                // SAFETY: `pid` was spawned by this process and has not been reaped yet.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+struct LivePidGuard {
+    pid: Option<u32>,
+    live_pids: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl LivePidGuard {
+    fn register(
+        child: &mut Child,
+        shutting_down: &AtomicBool,
+        live_pids: &Arc<Mutex<HashSet<u32>>>,
+    ) -> Result<Self> {
+        let pid = child.id();
+        if let Some(pid) = pid {
+            live_pids.lock().unwrap().insert(pid);
+        }
+        let guard = Self {
+            pid,
+            live_pids: Arc::clone(live_pids),
+        };
+        if shutting_down.load(Ordering::SeqCst) {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+            bail!("SSH pool is shutting down");
+        }
+        Ok(guard)
+    }
+
+    fn disarm(&mut self) -> Option<u32> {
+        self.pid.take()
+    }
+}
+
+impl Drop for LivePidGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.live_pids.lock().unwrap().remove(&pid);
         }
     }
 }
@@ -387,6 +460,8 @@ struct Tunnel {
     // Declare `child` before `_temp_dir` so Drop kills ssh before deleting the
     // socket directory.
     child: Child,
+    pid: Option<u32>,
+    live_pids: Arc<Mutex<HashSet<u32>>>,
     local_socket: PathBuf,
     stderr: StderrLog,
     _temp_dir: TempDir,
@@ -405,6 +480,10 @@ impl Tunnel {
 impl Drop for Tunnel {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+        if let Some(pid) = self.pid.take() {
+            self.live_pids.lock().unwrap().remove(&pid);
+        }
     }
 }
 
@@ -413,7 +492,7 @@ struct TempDir {
 }
 
 impl TempDir {
-    fn create(id: u64) -> Result<Self> {
+    fn create() -> Result<Self> {
         // Use `/tmp` when available so Unix socket paths stay well below
         // macOS's 104-byte `sun_path` limit even when `$TMPDIR` is long.
         let base = if Path::new("/tmp").is_dir() {
@@ -421,13 +500,26 @@ impl TempDir {
         } else {
             env::temp_dir()
         };
-        let path = base.join(format!("zrex-{}-{id}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-            .create(&path)
-            .with_context(|| format!("could not create SSH socket dir {}", path.display()))?;
-        Ok(Self { path })
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let suffix = crate::rex::random_hex(4);
+            let path = base.join(format!("zrex-{pid}-{suffix}"));
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("could not create SSH socket dir {}", path.display())
+                    });
+                }
+            }
+        }
+        bail!(
+            "could not create unique SSH socket dir in {}",
+            base.display()
+        )
     }
 
     fn path(&self) -> &Path {
@@ -450,35 +542,47 @@ struct StderrLog {
 
 impl StderrLog {
     fn attach(&self, stderr: tokio::process::ChildStderr) {
+        self.attach_reader(stderr);
+    }
+
+    fn attach_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(&self, stderr: R) {
         let lines = Arc::clone(&self.lines);
         let finished = Arc::clone(&self.finished);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut buf = Vec::with_capacity(MAX_STDERR_LINE_BYTES);
+            let mut discarding = false;
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let clipped = if trimmed.len() > MAX_STDERR_LINE_BYTES {
-                            let mut end = MAX_STDERR_LINE_BYTES;
-                            while !trimmed.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            &trimmed[..end]
-                        } else {
-                            trimmed
-                        };
-                        let mut queue = lines.lock().unwrap();
-                        if queue.len() >= MAX_STDERR_LINES {
-                            queue.pop_front();
-                        }
-                        queue.push_back(clipped.to_owned());
+                let chunk = match reader.fill_buf().await {
+                    Ok([]) | Err(_) => {
+                        push_stderr_line(&lines, &mut buf);
+                        break;
                     }
+                    Ok(chunk) => chunk,
+                };
+                let (slice, saw_newline) = match chunk.iter().position(|&b| b == b'\n') {
+                    Some(idx) => (&chunk[..=idx], true),
+                    None => (chunk, false),
+                };
+                let consume_len = slice.len();
+                if !discarding {
+                    let payload = if saw_newline {
+                        &slice[..slice.len() - 1]
+                    } else {
+                        slice
+                    };
+                    let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(buf.len());
+                    if payload.len() <= remaining {
+                        buf.extend_from_slice(payload);
+                    } else {
+                        buf.extend_from_slice(&payload[..remaining]);
+                        discarding = true;
+                    }
+                }
+                reader.consume(consume_len);
+                if saw_newline {
+                    push_stderr_line(&lines, &mut buf);
+                    discarding = false;
                 }
             }
             finished.notify_one();
@@ -495,6 +599,31 @@ impl StderrLog {
     fn last_line(&self) -> Option<String> {
         self.lines.lock().unwrap().back().cloned()
     }
+}
+
+fn push_stderr_line(lines: &Mutex<VecDeque<String>>, buf: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    let decoded = String::from_utf8_lossy(buf);
+    let trimmed = decoded.trim();
+    if !trimmed.is_empty() {
+        let clipped = if trimmed.len() > MAX_STDERR_LINE_BYTES {
+            let mut end = MAX_STDERR_LINE_BYTES;
+            while !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            &trimmed[..end]
+        } else {
+            trimmed
+        };
+        let mut queue = lines.lock().unwrap();
+        if queue.len() >= MAX_STDERR_LINES {
+            queue.pop_front();
+        }
+        queue.push_back(clipped.to_owned());
+    }
+    buf.clear();
 }
 
 /// Spawns ssh, retrying briefly while the kernel reports the binary as busy.
@@ -521,9 +650,15 @@ fn is_text_busy(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
-async fn start_tunnel(ssh_bin: &OsStr, addr: &SshAddress, timeout: Duration) -> Result<Tunnel> {
+async fn start_tunnel(
+    ssh_bin: &OsStr,
+    addr: &SshAddress,
+    timeout: Duration,
+    shutting_down: &AtomicBool,
+    live_pids: &Arc<Mutex<HashSet<u32>>>,
+) -> Result<Tunnel> {
     let id = NEXT_TUNNEL_ID.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = TempDir::create(id)?;
+    let temp_dir = TempDir::create()?;
     let deadline = Instant::now() + timeout;
 
     match &addr.socket {
@@ -536,13 +671,28 @@ async fn start_tunnel(ssh_bin: &OsStr, addr: &SshAddress, timeout: Duration) -> 
                 temp_dir,
                 deadline,
                 timeout,
+                shutting_down,
+                live_pids,
             )
             .await
         }
-        None => start_discovered_tunnel(ssh_bin, addr, id, temp_dir, deadline, timeout).await,
+        None => {
+            start_discovered_tunnel(
+                ssh_bin,
+                addr,
+                id,
+                temp_dir,
+                deadline,
+                timeout,
+                shutting_down,
+                live_pids,
+            )
+            .await
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_direct_tunnel(
     ssh_bin: &OsStr,
     addr: &SshAddress,
@@ -551,6 +701,8 @@ async fn start_direct_tunnel(
     temp_dir: TempDir,
     deadline: Instant,
     timeout: Duration,
+    shutting_down: &AtomicBool,
+    live_pids: &Arc<Mutex<HashSet<u32>>>,
 ) -> Result<Tunnel> {
     let local_socket = temp_dir.path().join("s.sock");
     let mut cmd = Command::new(ssh_bin);
@@ -571,6 +723,7 @@ async fn start_direct_tunnel(
     let mut child = spawn_ssh(&mut cmd)
         .await
         .with_context(|| format!("could not run `{}`", ssh_bin.to_string_lossy()))?;
+    let mut pid_guard = LivePidGuard::register(&mut child, shutting_down, live_pids)?;
     let stderr = StderrLog::default();
     if let Some(pipe) = child.stderr.take() {
         stderr.attach(pipe);
@@ -580,12 +733,15 @@ async fn start_direct_tunnel(
     Ok(Tunnel {
         id,
         child,
+        pid: pid_guard.disarm(),
+        live_pids: Arc::clone(live_pids),
         local_socket,
         stderr,
         _temp_dir: temp_dir,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_discovered_tunnel(
     ssh_bin: &OsStr,
     addr: &SshAddress,
@@ -593,6 +749,8 @@ async fn start_discovered_tunnel(
     temp_dir: TempDir,
     deadline: Instant,
     timeout: Duration,
+    shutting_down: &AtomicBool,
+    live_pids: &Arc<Mutex<HashSet<u32>>>,
 ) -> Result<Tunnel> {
     let ctl_socket = temp_dir.path().join("c.sock");
     let local_socket = temp_dir.path().join("s.sock");
@@ -617,6 +775,7 @@ async fn start_discovered_tunnel(
     let mut child = spawn_ssh(&mut master_cmd)
         .await
         .with_context(|| format!("could not run `{}`", ssh_bin.to_string_lossy()))?;
+    let mut pid_guard = LivePidGuard::register(&mut child, shutting_down, live_pids)?;
     let stderr = StderrLog::default();
     if let Some(pipe) = child.stderr.take() {
         stderr.attach(pipe);
@@ -665,6 +824,8 @@ async fn start_discovered_tunnel(
     Ok(Tunnel {
         id,
         child,
+        pid: pid_guard.disarm(),
+        live_pids: Arc::clone(live_pids),
         local_socket,
         stderr,
         _temp_dir: temp_dir,
@@ -1221,5 +1382,28 @@ JSON_END
         );
 
         let _ = fs::remove_file(&fake_ssh);
+    }
+
+    #[tokio::test]
+    async fn stderr_log_bounds_long_lines_and_keeps_subsequent_line() {
+        let log = StderrLog::default();
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        log.attach_reader(reader);
+
+        let write_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let long = vec![b'x'; 70 * 1024];
+            writer.write_all(&long).await.unwrap();
+            writer.write_all(b"\nshort final error\n").await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        write_task.await.unwrap();
+        log.wait_finished(Duration::from_secs(2)).await;
+
+        let lines: Vec<String> = log.lines.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_STDERR_LINE_BYTES);
+        assert_eq!(lines[1], "short final error");
     }
 }

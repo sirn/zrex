@@ -10,11 +10,12 @@
 | `src/cli.rs` | CLI argument parsing (`ls`, `p`/`pick`, `a`/`attach`, `forward`/`fwd`, `kill`, `completion`, `__complete`) and `USAGE` text |
 | `src/list.rs` | Single- and multi-server session/window/split listing (`zrex ls`) with terminal titles |
 | `src/completion.rs` | Shell completion installer (`bash`, `zsh`, `fish`) and dynamic `__complete` candidate generator |
-| `src/config.rs` | Saved-server config (`config.toml`), detach key and picker layout resolution, and server alias resolution shared across CLI commands, `zrex ls`, and the picker |
+| `src/config.rs` | Saved-server config (`config.toml`), detach key, picker layout, `allow_remote_open` (`ZREX_ALLOW_REMOTE_OPEN`), and server alias resolution shared across CLI commands, `zrex ls`, and the picker |
+| `src/fs_util.rs` | Private (`0o700`) directory creation and atomic temp-file-and-rename file writes with explicit file modes |
 | `src/discovery.rs` | Shared streaming parallel local + saved server discovery (`DiscoveryStream`, `fan_out`), address deduplication, and deadline handling used by `zrex ls` and the picker |
 | `src/text.rs` | One-line control-character sanitization, display-width truncation, percent-decoding, and home-path shortening helpers shared across CLI, config, session, app, and picker |
-| `src/picker/mod.rs` | `zrex pick` (`zrex p`) entrypoint, server loading, per-server discovery queries, attach execution, and saved-forward state (`PickerForwards`) |
-| `src/picker/runtime.rs` | Picker loop: turns terminal input, timers, and finished work into messages, paints changes, runs effects (discovery task, attach handoff, manage and forwards actions), and arms the 3-second silent refresh deadline that the model keeps in `App::refresh_at` |
+| `src/picker/mod.rs` | `zrex pick` (`zrex p`) entrypoint, server loading, `DiscoveryPool` connection reuse/backoff, pipelined per-server discovery queries, attach execution, and saved-forward state (`PickerForwards`) |
+| `src/picker/runtime.rs` | Picker loop: turns event-driven terminal input, forward state notifications, timers, and finished work into messages, paints changes, runs non-blocking/interruptible effects (discovery task, background restore, attach handoff, manage and forwards actions), and arms the 3-second silent refresh deadline that the model keeps in `App::refresh_at` |
 | `src/picker/app.rs` | Picker model (`App`), `Msg` and `Effect` types, `update`, `prepare` (keeps the painted scroll origins and matches, and whether the open dialog fits), and text input editing |
 | `src/picker/app/discovery.rs` | Discovery messages: numbered passes (epochs), merge of per-server results, and which effects supersede or rerun a pass |
 | `src/picker/app/forwards.rs` | Forwards messages: opens the tab and sets the busy text before the runtime acts, then applies the results |
@@ -25,14 +26,14 @@
 | `src/picker/style.rs` | Compact and tree row styling (`Vec<StyledSpan>` per row), right-aligned column layout, and display-width truncation |
 | `src/picker/manage.rs` | Rename and kill RPC execution (`ManageOp`, `run_manage_op`) and the new listing of the changed server |
 | `src/picker/tree.rs` | Tree-layout line builders (`Target`, `Session`, `Manage`) |
-| `src/picker/screen.rs` | Alternate screen and `ratatui::Terminal` ownership for one picker visit (`Screen`) and the raw-mode guard (`RawModeGuard`) |
+| `src/picker/screen.rs` | Alternate screen and `ratatui::Terminal` ownership for one picker visit (`Screen`), raw-mode guard (`RawModeGuard`), and Unix `poll(2)` stdin waiter (`StdinWaiter`) + `SIGWINCH` handling |
 | `src/picker/view/` | Draws `App` and its `Listing` without changing them: frame and `windows`/`agents` tab bar (`view/mod.rs`), list rows (`attach.rs`, `forwards.rs`), centred dialogs (`dialog.rs`), and span-to-`Line` conversion (`rows.rs`) |
 | `src/picker/theme.rs` | Semantic styles per `StyleRole` from the eight ANSI palette colors, honoring `NO_COLOR` |
 | `src/picker/keys.rs` | Quit and detach key predicates and the queued quit-key drain after a return from attach |
 | `src/picker/forwards.rs` | Interactive `Ctrl-F` forwards view model (`ForwardsView`), key/action handling (`ForwardsAction`), and live forward/listening-port fetching |
 | `src/forward/mod.rs` | `zrex forward` (`fwd`) subcommand dispatch (`new`, `open`, `share`, `ssh-agent`, `ls`, `close`), multi-server listing, and table/JSON/quiet formatting |
 | `src/forward/spec.rs` | SSH-style `-L`/`-R` TCP and Unix socket spec parsing, `open`/`share` target parsing, and URL host/port rewriting |
-| `src/forward/tunnel.rs` | `com.superlogical.tunnel` block lifecycle, `ForwardManager`, TCP/Unix listener and dialer loops, reconnect backoff, and `list_server_forwards` |
+| `src/forward/tunnel.rs` | `com.superlogical.tunnel` block lifecycle, `ForwardManager` (per-`(server, session)` `Control` pooling), private atomic Unix socket binding, TCP/Unix listener and dialer loops, reconnect backoff, and `list_server_forwards` |
 | `src/forward/store.rs` | `$XDG_STATE_HOME/zrex/forwards.json` persistence and single-instance `forwards.lock` file locking for `zrex pick` |
 | `src/forward/browser.rs` | Cross-platform local browser launcher (`$BROWSER`, `open`/`xdg-open`) for `zrex forward open`, picker `o`, and a `client_perform_requested` URL from another client's `rex open` |
 | `src/app/mod.rs` | Attach lifecycle: interruptible pre-attach connect, bootstrap, block ownership, sizing, VT stream priming, live pass-through loop, events, and detach-interruptible reconnection |
@@ -125,7 +126,7 @@ Programs in a block ask the server, not the host terminal, for colors and status
 - `session.bootstrap` with `event_scope: "session"` omits `block_event`, which prevents bell and OSC 52 clipboard events from arriving. `zrex` always bootstraps with `event_scope: "all"`.
 
 ### Requests That Name This Client
-- `client_perform_requested` asks this client to perform one of its actions for another client's `client.perform`, such as `rex open` sending a URL. The request names a client, not a session: the server passes `session_id` on unchecked, and the requester need not be attached to it. `Attached::event` answers these before its session filter, and `answer_perform` replies with `client.reply` (`result: null` on success, `refused` when the URL does not open, `bad_request` without a url, `not_supported` for any other action) so the caller fails fast instead of waiting out its timeout (10 seconds by default).
+- `client_perform_requested` asks this client to perform one of its actions for another client's `client.perform`, such as `rex open` sending a URL. The request names a client, not a session: the server passes `session_id` on unchecked, and the requester need not be attached to it. `Attached::event` answers these before its session filter, and `answer_perform` replies with `client.reply` (`result: null` on success, `refused` when disabled or when the URL does not open, `rate_limited` when bursts exceed the limit, `bad_request` without a url, `not_supported` for any other action) so the caller fails fast instead of waiting out its timeout (10 seconds by default). Remote `client.url.open` restricts schemes to `http`, `https`, and `mailto`, rate-limits bursts, and can be disabled via `allow_remote_open = false` in `config.toml` or `ZREX_ALLOW_REMOTE_OPEN=0`.
 - A Rex terminal sets `BROWSER=rex-open`, which would send an opened URL back to a Rex server. `build_browser_commands` skips `rex`, `rex-open` and `zrex` entries, and every launched opener runs with `BROWSER` removed so a fallback inside `xdg-open` cannot loop either.
 
 ### Windows, Splits, and Block Ownership
@@ -136,6 +137,7 @@ Programs in a block ask the server, not the host terminal, for colors and status
 
 ### Port and Socket Forwarding (`com.superlogical.tunnel`)
 - Forwards are detached session blocks created with `session.new_block` using creator `com.superlogical.tunnel` in two flavors: `com.superlogical.tunnel.dial` (`-L`, client listens locally and server dials the target) and `com.superlogical.tunnel.listen` (`-R` and `ssh-agent`, server listens remotely and client dials the local target or SSH agent socket).
+- `ForwardManager` pools one `/api/control` connection per `(server, session)` and bounds concurrent byte-stream relays.
 - Each forwarded connection opens a `/api/data` WebSocket with subprotocol `rex.data.bytes.v1` (`src/rex/bytes.rs`) and relays raw bytes bidirectionally between the local TCP/Unix stream and the remote tunnel endpoint (`relay_io`).
 - `zrex forward ls`, `zrex forward close`, `zrex pick` (`Ctrl-F`), and `__complete` discover active, away, and orphaned forwards by querying `session.list_blocks`, `session.list_clients`, and `com.superlogical.tunnel.info` (`tunnel::list_server_forwards`).
 - `zrex forward open <BLOCK>` and the picker's `Ctrl-F` view query `com.superlogical.terminal.ports` to list listening TCP ports inside a terminal block, gracefully falling back on older servers that do not expose the method.

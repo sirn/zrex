@@ -12,9 +12,12 @@ pub fn snapshot_len(bytes: &[u8]) -> Result<Option<usize>> {
     if &bytes[..8] != MAGIC {
         bail!("the stream does not start with a terminal snapshot");
     }
-    let mut offset = 10;
+    let mut offset: usize = 10;
     loop {
-        if bytes.len() < offset + 10 {
+        let header_end = offset
+            .checked_add(10)
+            .ok_or_else(|| anyhow::anyhow!("terminal snapshot header overflow"))?;
+        if bytes.len() < header_end {
             return Ok(None);
         }
         let tag = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
@@ -24,7 +27,9 @@ pub fn snapshot_len(bytes: &[u8]) -> Result<Option<usize>> {
             bytes[offset + 4],
             bytes[offset + 5],
         ]) as usize;
-        let end = offset + 10 + len;
+        let end = header_end
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("terminal snapshot record length overflow"))?;
         if bytes.len() < end {
             return Ok(None);
         }
@@ -258,10 +263,36 @@ impl Filter {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
-        for &byte in bytes {
-            self.byte(byte);
+        let mut out = Vec::with_capacity(bytes.len());
+        self.push_into(bytes, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        std::mem::swap(&mut self.out, out);
+        self.process_bytes(bytes);
+        std::mem::swap(&mut self.out, out);
+    }
+
+    fn process_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if matches!(self.state, State::Ground)
+                && self.host_state == HostState::Ground
+                && self.utf8_pending == 0
+            {
+                let run = bytes
+                    .iter()
+                    .position(|&b| b >= 0x80 || b == 0x1b)
+                    .unwrap_or(bytes.len());
+                if run > 0 {
+                    self.out.extend_from_slice(&bytes[..run]);
+                    bytes = &bytes[run..];
+                    continue;
+                }
+            }
+            self.byte(bytes[0]);
+            bytes = &bytes[1..];
         }
-        std::mem::take(&mut self.out)
     }
 
     fn emit_byte(&mut self, byte: u8) {
@@ -1441,5 +1472,34 @@ mod tests {
         assert!(!filter.host_is_ground());
         let _ = filter.push(b"1m");
         assert!(filter.host_is_ground());
+    }
+
+    #[test]
+    fn snapshot_len_handles_u32_max_record_without_overflow() {
+        let mut buf = Vec::from(&b"GHOSTSNP\x01\x00"[..]);
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        // Must return Ok(None) cleanly (or overflow error on 32-bit), never panic.
+        if let Ok(val) = snapshot_len(&buf) {
+            assert_eq!(val, None);
+        }
+    }
+
+    #[test]
+    fn push_into_matches_single_byte_processing() {
+        let sample = b"plain ASCII text \x1b[31mred\x1b[0m \xc3\xa9\x18\x1a\x1b]0;title\x07\x1b_rex1;42;{\"ok\":true}\x1b\\\x1b_other;abc\x1b\\tail\x1b[6nmore";
+        let mut bulk = Filter::new(42);
+        let mut bulk_out = b"prefix:".to_vec();
+        bulk.push_into(sample, &mut bulk_out);
+
+        let mut single = Filter::new(42);
+        let mut single_out = b"prefix:".to_vec();
+        for &b in sample {
+            single_out.extend_from_slice(&single.push(&[b]));
+        }
+
+        assert_eq!(bulk_out, single_out);
+        assert_eq!(bulk.host_is_ground(), single.host_is_ground());
     }
 }

@@ -136,6 +136,8 @@ pub struct Config {
     #[serde(default)]
     pub picker_layout: Option<String>,
     #[serde(default)]
+    pub allow_remote_open: Option<bool>,
+    #[serde(default)]
     pub servers: BTreeMap<String, String>,
 }
 
@@ -268,6 +270,31 @@ pub(crate) fn resolve_picker_layout_in(config: &Config, env: Option<&str>) -> Re
     {
         Some(raw) => raw.parse(),
         None => Ok(PickerLayout::default()),
+    }
+}
+
+/// Resolves whether remote `client.url.open` requests are permitted from
+/// `ZREX_ALLOW_REMOTE_OPEN`, `allow_remote_open` in `config.toml`, or the
+/// default (`true`).
+pub fn resolve_allow_remote_open(env: Option<&str>) -> Result<bool> {
+    if let Some(raw) = env.filter(|value| !value.trim().is_empty()) {
+        return parse_bool_setting("ZREX_ALLOW_REMOTE_OPEN", raw);
+    }
+    resolve_allow_remote_open_in(&load_config()?, None)
+}
+
+pub(crate) fn resolve_allow_remote_open_in(config: &Config, env: Option<&str>) -> Result<bool> {
+    if let Some(raw) = env.filter(|value| !value.trim().is_empty()) {
+        return parse_bool_setting("ZREX_ALLOW_REMOTE_OPEN", raw);
+    }
+    Ok(config.allow_remote_open.unwrap_or(true))
+}
+
+fn parse_bool_setting(name: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("invalid {name} value `{raw}`; use true or false"),
     }
 }
 
@@ -435,6 +462,7 @@ mod tests {
         Config {
             detach_key: None,
             picker_layout: None,
+            allow_remote_open: None,
             servers: entries
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -737,5 +765,23 @@ mod tests {
             resolve_picker_layout_in(&tree_cfg, Some("compact")).unwrap(),
             PickerLayout::Compact
         );
+    }
+
+    #[test]
+    fn resolves_allow_remote_open_from_env_and_config() {
+        let default_cfg = Config::default();
+        assert!(resolve_allow_remote_open_in(&default_cfg, None).unwrap());
+        assert!(!resolve_allow_remote_open_in(&default_cfg, Some("false")).unwrap());
+        assert!(!resolve_allow_remote_open_in(&default_cfg, Some("0")).unwrap());
+        assert!(resolve_allow_remote_open_in(&default_cfg, Some("yes")).unwrap());
+        assert!(resolve_allow_remote_open_in(&default_cfg, Some("maybe")).is_err());
+
+        let disabled_cfg = Config {
+            allow_remote_open: Some(false),
+            ..Config::default()
+        };
+        assert!(!resolve_allow_remote_open_in(&disabled_cfg, None).unwrap());
+        assert!(!resolve_allow_remote_open_in(&disabled_cfg, Some("  ")).unwrap());
+        assert!(resolve_allow_remote_open_in(&disabled_cfg, Some("1")).unwrap());
     }
 }

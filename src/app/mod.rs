@@ -3,6 +3,7 @@ mod replies;
 mod rpc;
 mod terminal;
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
@@ -12,9 +13,11 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::config::{DetachKey, ServerConfig};
+use crate::config::{self, DetachKey, ServerConfig};
 use crate::forward::browser;
-use crate::rex::control::{CALL_TIME, CallTimeout, Control, Events};
+use crate::rex::control::{
+    CALL_TIME, CallTimeout, Control, Events, HandshakeRejected, UnsupportedRevision,
+};
 use crate::rex::data::{Data, StreamClosed};
 use crate::rex::proto;
 use crate::rex::stream::{self, Filter};
@@ -38,6 +41,11 @@ use self::terminal::{
 /// Cap each `com.superlogical.terminal.write` request so huge pastes stay well
 /// within WebSocket frame limits while normal input goes out in one call.
 const MAX_WRITE_BYTES: usize = 64 * 1024;
+const MAX_DRAIN_BYTES: usize = 64 * 1024;
+const MAX_DRAIN_CHUNKS: usize = 16;
+const MAX_DEFERRED_OUT_BYTES: usize = 1024 * 1024;
+const MAX_REMOTE_OPENS: usize = 4;
+const REMOTE_OPEN_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_secs(10);
 const PROBE_TIME: Duration = Duration::from_secs(5);
 const DETACH_TIME: Duration = Duration::from_secs(1);
@@ -251,6 +259,8 @@ async fn attach_block(
     detach_key: DetachKey,
 ) -> Result<AttachExit> {
     let size = crossterm::terminal::size()?;
+    let allow_remote_open =
+        config::resolve_allow_remote_open(std::env::var("ZREX_ALLOW_REMOTE_OPEN").ok().as_deref())?;
     let mut guard = Screen::enter(terminal_mode)?;
     let probed = guard.probe_theme();
     let mut input = InputReader::spawn()?;
@@ -275,6 +285,7 @@ async fn attach_block(
     };
     attached.detach_key = detach_key;
     attached.host_replied = probed.replied;
+    attached.allow_remote_open = allow_remote_open;
     // Replies the probe cut off (or any delayed scheme report after
     // WATCH_SCHEME) can arrive after probe_theme returns, so the reader that
     // takes over stdin starts out holding any unfinished tail and expecting
@@ -306,9 +317,16 @@ async fn attach_block(
                             }
                             Interruptible::Done(Err(error)) => lost = Some(error),
                             Interruptible::Done(Ok(())) => {
-                                while let Some(next) = attached.data.try_next_chunk() {
+                                let mut drained_bytes = bytes.len();
+                                let mut drained_chunks = 1usize;
+                                while drained_bytes < MAX_DRAIN_BYTES
+                                    && drained_chunks < MAX_DRAIN_CHUNKS
+                                    && let Some(next) = attached.data.try_next_chunk()
+                                {
                                     match next {
                                         Ok(more) => {
+                                            drained_bytes += more.len();
+                                            drained_chunks += 1;
                                             match input
                                                 .await_or_detach(
                                                     detach_key,
@@ -456,12 +474,12 @@ async fn attach_block(
                 // it, so use it — without blocking the event loop while waiting
                 // for the reply.
                 if probe_inflight.is_none() {
-                    match ctrl.start_call("server.version", Value::Null) {
-                        Ok(rx) => {
+                    match ctrl.start_call_guarded("server.version", Value::Null) {
+                        Ok(pending) => {
                             probe_inflight = Some(InflightCall {
                                 method: "server.version",
                                 timeout: PROBE_TIME,
-                                rx,
+                                pending,
                                 deadline: tokio::time::Instant::now() + PROBE_TIME,
                             });
                         }
@@ -589,6 +607,7 @@ async fn finish_detach(
         DetachMode::Immediate => {
             if !ctrl.is_lost() {
                 let _ = ctrl.post("session.detach", json!({"session_id": attached.session_id}));
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -629,27 +648,48 @@ impl Ending {
     }
 }
 
+struct RemoteOpenLimiter {
+    recent: VecDeque<Instant>,
+}
+
+impl RemoteOpenLimiter {
+    fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.recent.front() {
+            if now.saturating_duration_since(oldest) >= REMOTE_OPEN_WINDOW {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent.len() >= MAX_REMOTE_OPENS {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 /// The `client.reply` that answers a `client_perform_requested` event, or
 /// `None` when the event names no call to answer.
-fn perform_reply(body: &Value, open: impl Fn(&str) -> Result<()>) -> Option<Value> {
-    let call_id = body.get("call_id").and_then(Value::as_str)?;
-    let action = body
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let reply = match action {
+fn perform_reply(body: &Value, open: impl FnOnce(&str) -> Result<()>) -> Option<Value> {
+    let req: proto::PerformRequest = serde_json::from_value(body.clone()).ok()?;
+    let call_id = req.call_id;
+    let reply = match req.action.as_str() {
         "client.url.open" => {
-            let url = body
-                .get("args")
-                .and_then(|args| args.get("url"))
-                .and_then(Value::as_str);
+            let url = req.args.get("url").and_then(Value::as_str);
             match url {
                 Some(url) => match open(url) {
                     Ok(()) => json!({"call_id": call_id, "result": null}),
-                    Err(error) => reply_error(call_id, "refused", &format!("{error:#}")),
+                    Err(error) => reply_error(&call_id, "refused", &format!("{error:#}")),
                 },
                 None => reply_error(
-                    call_id,
+                    &call_id,
                     "bad_request",
                     "client.url.open needs a url argument",
                 ),
@@ -658,27 +698,12 @@ fn perform_reply(body: &Value, open: impl Fn(&str) -> Result<()>) -> Option<Valu
         // Answering an action zrex cannot perform keeps `rex open` from
         // waiting out its whole timeout for an answer that never comes.
         other => reply_error(
-            call_id,
+            &call_id,
             "not_supported",
             &format!("zrex cannot perform {other}"),
         ),
     };
     Some(reply)
-}
-
-/// Answers a `client_perform_requested` event. A request names this client and
-/// not its session, and the server passes the session on unchecked, so the
-/// attach loop answers it before the session filter.
-fn answer_perform(body: &Value, ctrl: &mut Control) {
-    let browser_env = std::env::var("BROWSER").ok();
-    let reply = perform_reply(body, |url| {
-        browser::open_client_url(url, browser_env.as_deref())
-    });
-    if let Some(reply) = reply {
-        // The caller waits for this answer, not for its response, so the attach
-        // loop does not wait for the round trip.
-        let _ = ctrl.post("client.reply", reply);
-    }
 }
 
 fn reply_error(call_id: &str, code: &str, message: &str) -> Value {
@@ -698,11 +723,14 @@ struct Attached<'a> {
     filter: Filter,
     pending: Vec<u8>,
     out: Vec<u8>,
+    deferred_out: Vec<u8>,
     input_buf: Vec<u8>,
     write_queue: String,
     write_inflight: Option<InflightCall>,
     replies: Replies,
     detach_key: DetachKey,
+    allow_remote_open: bool,
+    open_limiter: RemoteOpenLimiter,
     host_replied: bool,
     primed: bool,
     theme_dirty: bool,
@@ -727,15 +755,15 @@ impl<'a> Attached<'a> {
                 }),
             )
             .await?;
-        let client_id = bootstrap
-            .get("client_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("bootstrap returned no client_id"))?
-            .to_owned();
-        let view = bootstrap
-            .get("selected_session")
-            .and_then(|selected| selected.get("view"))
-            .cloned()
+        let parsed: proto::BootstrapReply =
+            serde_json::from_value(bootstrap.clone()).unwrap_or_default();
+        let client_id = parsed
+            .client_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("bootstrap returned no client_id"))?;
+        let view = parsed
+            .selected_session
+            .and_then(|selected| selected.view)
             .ok_or_else(|| anyhow!("bootstrap attached to no session"))?;
         let block_id = match selection {
             BlockSelection::Exact(id) if session::has_block(&view, id) => id.to_owned(),
@@ -769,11 +797,14 @@ impl<'a> Attached<'a> {
             filter,
             pending: Vec::new(),
             out: Vec::new(),
+            deferred_out: Vec::new(),
             input_buf: Vec::new(),
             write_queue: String::new(),
             write_inflight: None,
             replies: Replies::default(),
             detach_key: DetachKey::default(),
+            allow_remote_open: true,
+            open_limiter: RemoteOpenLimiter::new(),
             host_replied: false,
             primed: false,
             theme_dirty: false,
@@ -787,11 +818,79 @@ impl<'a> Attached<'a> {
         BlockRef::new(&self.session_id, &self.block_id)
     }
 
+    /// Answers a `client_perform_requested` event. A request names this client
+    /// and not its session, and the server passes the session on unchecked, so
+    /// the attach loop answers it before the session filter.
+    fn answer_perform(&mut self, body: &Value, ctrl: &mut Control) {
+        let req: Option<proto::PerformRequest> = serde_json::from_value(body.clone()).ok();
+        let reply = if let Some(req) = &req
+            && req.action == "client.url.open"
+            && !self.allow_remote_open
+        {
+            Some(reply_error(
+                &req.call_id,
+                "refused",
+                "remote URL opening is disabled by configuration",
+            ))
+        } else if let Some(req) = &req
+            && req.action == "client.url.open"
+            && !self.open_limiter.allow(Instant::now())
+        {
+            Some(reply_error(
+                &req.call_id,
+                "rate_limited",
+                "too many remote URL open requests",
+            ))
+        } else {
+            let browser_env = std::env::var("BROWSER").ok();
+            perform_reply(body, |url| {
+                browser::open_client_url(url, browser_env.as_deref())
+            })
+        };
+        if let Some(reply) = reply {
+            // The caller waits for this answer, not for its response, so the
+            // attach loop does not wait for the round trip.
+            let _ = ctrl.post("client.reply", reply);
+        }
+    }
+
+    fn emit_out_of_band(&mut self, bytes: &[u8]) {
+        if self.filter.host_is_ground() {
+            self.out.extend_from_slice(bytes);
+        } else if self
+            .deferred_out
+            .len()
+            .checked_add(bytes.len())
+            .is_some_and(|len| len <= MAX_DEFERRED_OUT_BYTES)
+        {
+            self.deferred_out.extend_from_slice(bytes);
+        }
+    }
+
+    fn flush_deferred_if_ground(&mut self) {
+        if !self.deferred_out.is_empty() && self.filter.host_is_ground() {
+            self.out.extend_from_slice(&self.deferred_out);
+            self.deferred_out.clear();
+        }
+    }
+
     async fn feed(&mut self, bytes: &[u8], ctrl: &mut Control) -> Result<()> {
         if self.primed {
-            let filtered = self.filter.push(bytes);
-            self.out.extend_from_slice(&filtered);
+            self.filter.push_into(bytes, &mut self.out);
+            self.flush_deferred_if_ground();
             return Ok(());
+        }
+        if self
+            .pending
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|len| len > session::MAX_TOTAL_BLOB_BYTES)
+        {
+            self.pending.clear();
+            bail!(
+                "terminal snapshot exceeded maximum size of {} bytes",
+                session::MAX_TOTAL_BLOB_BYTES
+            );
         }
         self.pending.extend_from_slice(bytes);
         let Some(len) = stream::snapshot_len(&self.pending)? else {
@@ -831,6 +930,7 @@ impl<'a> Attached<'a> {
             b"\x07",
         ));
         self.primed = true;
+        self.flush_deferred_if_ground();
         Ok(())
     }
 
@@ -1058,7 +1158,7 @@ impl<'a> Attached<'a> {
         self.write_inflight = Some(InflightCall {
             method: "com.superlogical.terminal.write",
             timeout: CALL_TIME,
-            rx: ctrl.start_write(self.block(), &chunk)?,
+            pending: ctrl.start_write(self.block(), &chunk)?,
             deadline: tokio::time::Instant::now() + CALL_TIME,
         });
         Ok(())
@@ -1129,7 +1229,7 @@ impl<'a> Attached<'a> {
         // and the server never checked that name, so answer it before the
         // filter below drops it unanswered.
         if event == "client_perform_requested" {
-            answer_perform(body, ctrl);
+            self.answer_perform(body, ctrl);
         }
         let session = body
             .get("session_id")
@@ -1174,38 +1274,44 @@ impl<'a> Attached<'a> {
     }
 
     async fn block_event(&mut self, body: &Value, ctrl: &mut Control) -> Result<()> {
-        let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-        let payload = body.get("payload").cloned().unwrap_or(Value::Null);
-        match name {
+        let Ok(env) = serde_json::from_value::<proto::BlockEventEnvelope>(body.clone()) else {
+            return Ok(());
+        };
+        match env.name.as_str() {
             "bell" => {
-                self.out.push(b'\x07');
+                self.emit_out_of_band(b"\x07");
             }
             "clipboard_written" => {
-                let text = match payload.get("text").and_then(Value::as_str) {
-                    Some(text) => text.to_owned(),
+                let payload: proto::ClipboardWrittenPayload =
+                    serde_json::from_value(env.payload).unwrap_or_default();
+                let text = match payload.text {
+                    Some(text) => {
+                        if text.len() > session::MAX_TOTAL_BLOB_BYTES {
+                            return Ok(());
+                        }
+                        text
+                    }
                     None => {
-                        let id = payload.get("id").and_then(Value::as_i64).unwrap_or(0);
+                        let id = payload.id.unwrap_or(0);
                         clipboard(ctrl, self.block(), id).await?
                     }
                 };
                 if !text.is_empty() {
                     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-                    self.out
-                        .extend_from_slice(format!("\x1b]52;c;{encoded}\x07").as_bytes());
+                    self.emit_out_of_band(format!("\x1b]52;c;{encoded}\x07").as_bytes());
                 }
             }
             "desktop_notification" => {
-                let title = payload.get("title").and_then(Value::as_str).unwrap_or("");
-                let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
-                let text = if title.is_empty() {
-                    body.to_owned()
+                let payload: proto::DesktopNotificationPayload =
+                    serde_json::from_value(env.payload).unwrap_or_default();
+                let text = if payload.title.is_empty() {
+                    payload.body
                 } else {
-                    format!("{title}: {body}")
+                    format!("{}: {}", payload.title, payload.body)
                 };
-                let clean = text.replace(['\x07', '\x1b'], "");
+                let clean = crate::text::clean_one_line(&text);
                 if !clean.is_empty() {
-                    self.out
-                        .extend_from_slice(format!("\x1b]9;{clean}\x07").as_bytes());
+                    self.emit_out_of_band(format!("\x1b]9;{clean}\x07").as_bytes());
                 }
             }
             _ => {}
@@ -1223,30 +1329,32 @@ impl<'a> Attached<'a> {
                 }),
             )
             .await?;
-        let Some(selected) = bootstrap.get("selected_session") else {
+        let parsed: proto::BootstrapReply =
+            serde_json::from_value(bootstrap.clone()).unwrap_or_default();
+        let Some(selected) = parsed.selected_session else {
             return Ok(Some(Ending::Session));
         };
         if selected
-            .get("session_id")
-            .and_then(Value::as_str)
+            .session_id
+            .as_deref()
             .is_some_and(|id| id != self.session_id)
         {
             return Ok(Some(Ending::Session));
         }
-        let Some(view) = selected.get("view") else {
+        let Some(view) = selected.view else {
             return Ok(Some(Ending::Session));
         };
-        if let Some(client_id) = bootstrap.get("client_id").and_then(Value::as_str) {
-            self.client_id = client_id.to_owned();
+        if let Some(client_id) = parsed.client_id.filter(|id| !id.is_empty()) {
+            self.client_id = client_id;
         }
-        self.fallback_title = session::fallback_title_for(&bootstrap, view, &self.block_id);
+        self.fallback_title = session::fallback_title_for(&bootstrap, &view, &self.block_id);
         if let Ok(size) = crossterm::terminal::size() {
             self.size = size;
         }
         // A dropped connection gives the block back to its owner, unless
         // another client claimed it meanwhile. Claim it again only when
         // nobody else holds it.
-        let owner = session::owner_of(view, &self.block_id);
+        let owner = session::owner_of(&view, &self.block_id);
         if owner.is_some_and(|owner| owner != self.client_id) {
             self.owns = false;
             self.reconnect_data(ctrl).await?;
@@ -1255,7 +1363,7 @@ impl<'a> Attached<'a> {
         if let Err(error) = start_take(ctrl, self.block())?.finish().await {
             // A refusal while the block is still in the view is worth another
             // try. A missing block is not.
-            if session::has_block(view, &self.block_id) {
+            if session::has_block(&view, &self.block_id) {
                 return Err(error);
             }
             return Ok(Some(Ending::Block));
@@ -1281,6 +1389,7 @@ impl<'a> Attached<'a> {
                 self.data = Data::open(self.server, &ticket).await?;
                 self.filter = Filter::new(self.data.nonce);
                 self.pending.clear();
+                self.deferred_out.clear();
                 self.primed = false;
                 Ok(())
             }
@@ -1357,6 +1466,13 @@ enum Recovered {
     Ended(Ending),
 }
 
+fn is_permanent_reconnect_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<UnsupportedRevision>().is_some()
+        || error
+            .downcast_ref::<proto::ApiError>()
+            .is_some_and(|api| matches!(api.status, 401 | 403))
+}
+
 async fn recover(
     token: &mut Option<String>,
     ctrl: &mut Control,
@@ -1392,7 +1508,10 @@ async fn recover(
                 return Ok(Recovered::Live);
             }
             Ok(Some(ending)) => return Ok(Recovered::Ended(ending)),
-            Err(_) => {
+            Err(error) => {
+                if is_permanent_reconnect_error(&error) {
+                    return Err(error);
+                }
                 if let Interruptible::Detach { double } = input
                     .await_or_detach(detach_key, true, tokio::time::sleep(delay))
                     .await
@@ -1416,11 +1535,22 @@ async fn attempt(
         .await
         .is_err()
     {
-        let (new_ctrl, new_events) =
-            Control::connect_once(attached.server, token.as_deref(), CONNECT_TIME).await?;
-        *token = new_ctrl.reconnect_token.clone();
-        *ctrl = new_ctrl;
-        *events = new_events;
+        match Control::connect_once(attached.server, token.as_deref(), CONNECT_TIME).await {
+            Ok((new_ctrl, new_events)) => {
+                *token = new_ctrl.reconnect_token.clone();
+                *ctrl = new_ctrl;
+                *events = new_events;
+            }
+            Err(error) => {
+                if error.downcast_ref::<proto::ApiError>().is_some()
+                    || error.downcast_ref::<HandshakeRejected>().is_some()
+                    || error.downcast_ref::<UnsupportedRevision>().is_some()
+                {
+                    *token = None;
+                }
+                return Err(error);
+            }
+        }
     }
     attached.reconnect(ctrl).await
 }
@@ -1493,7 +1623,7 @@ fn closed_block(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use base64::Engine as _;
     use futures_util::{SinkExt, StreamExt};
@@ -1502,18 +1632,19 @@ mod tests {
 
     use crate::config::DetachKey;
     use crate::rex::ServerAddress;
-    use crate::rex::control::Control;
+    use crate::rex::control::{Control, UnsupportedRevision};
     use crate::rex::data::StreamClosed;
     use crate::rex::proto::ApiError;
     use crate::rex::test_support::{accept_ws, bind_tcp, handshake_control};
+    use crate::session;
 
     use super::replies::{PALETTE_BATCH, PALETTE_LEN, REPLY_HOLD, Theme, theme_query_batches};
     use super::rpc::finish_inflight;
     use super::terminal::InputReader;
     use super::{
-        Attached, BlockSelection, Ending, Flow, RETRY_FIRST, RETRY_MAX, Recovered, backoff,
-        closed_block, detach, perform_reply, recover, take_utf8, take_write_chunk,
-        write_target_gone,
+        Attached, BlockSelection, Ending, Flow, MAX_REMOTE_OPENS, RETRY_FIRST, RETRY_MAX,
+        Recovered, backoff, closed_block, detach, perform_reply, recover, take_utf8,
+        take_write_chunk, write_target_gone,
     };
 
     fn snapshot_header() -> Vec<u8> {
@@ -3264,5 +3395,298 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["call_id"], "7");
         assert_eq!(replies[0]["error"]["code"], "not_supported");
+    }
+
+    #[tokio::test]
+    async fn block_event_sanitizes_defers_mid_sequence_and_caps_clipboard() {
+        let (address, server) = spawn_perform_server().await;
+        let (mut ctrl, _events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Selectors(None, None),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+        attached.primed = true;
+
+        // Leave host mid-CSI.
+        attached.feed(b"\x1b[38;2;", &mut ctrl).await.unwrap();
+        assert!(!attached.filter.host_is_ground());
+
+        // Bell and desktop notification with control/C1 bytes arrive mid-CSI.
+        attached
+            .event(
+                "block_event",
+                &json!({
+                    "session_id": "session:1",
+                    "block_id": "block:1",
+                    "name": "bell",
+                    "payload": {}
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+        attached
+            .event(
+                "block_event",
+                &json!({
+                    "session_id": "session:1",
+                    "block_id": "block:1",
+                    "name": "desktop_notification",
+                    "payload": {
+                        "title": "Hi\x1b]9;evil\x07",
+                        "body": "line1\r\n\x18\x1a\u{009b}31mline2"
+                    }
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+
+        // Oversized inline clipboard_written is ignored safely.
+        let huge = "a".repeat(session::MAX_TOTAL_BLOB_BYTES + 1);
+        attached
+            .event(
+                "block_event",
+                &json!({
+                    "session_id": "session:1",
+                    "block_id": "block:1",
+                    "name": "clipboard_written",
+                    "payload": {"text": huge}
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+
+        let mut mid = Vec::new();
+        attached.flush(&mut mid).unwrap();
+        assert_eq!(mid, b"\x1b[38;2;");
+        assert!(!attached.deferred_out.is_empty());
+
+        // Completing the CSI flushes deferred out-of-band events after it.
+        attached.feed(b"1;2;3m", &mut ctrl).await.unwrap();
+        let mut after = Vec::new();
+        attached.flush(&mut after).unwrap();
+        assert!(after.starts_with(b"1;2;3m\x07\x1b]9;"));
+        let tail = &after[b"1;2;3m\x07\x1b]9;".len()..];
+        assert!(tail.ends_with(b"\x07"));
+        let msg = std::str::from_utf8(&tail[..tail.len() - 1]).unwrap();
+        assert!(!msg.chars().any(char::is_control), "got {msg:?}");
+        assert!(msg.contains("Hi") && msg.contains("line1") && msg.contains("line2"));
+
+        detach(&mut ctrl, &mut attached).await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn pending_snapshot_rejects_oversized_data() {
+        let (address, server) = spawn_perform_server().await;
+        let (mut ctrl, _events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Selectors(None, None),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+        attached.pending = vec![0u8; session::MAX_TOTAL_BLOB_BYTES];
+        let err = attached.feed(b"x", &mut ctrl).await.unwrap_err();
+        assert!(err.to_string().contains("maximum size"));
+        assert!(attached.pending.is_empty());
+        detach(&mut ctrl, &mut attached).await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn answer_perform_enforces_disable_flag_and_rate_limit() {
+        let (address, server) = spawn_perform_server().await;
+        let (mut ctrl, _events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Selectors(None, None),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+
+        attached.allow_remote_open = false;
+        attached
+            .event(
+                "client_perform_requested",
+                &json!({
+                    "call_id": "disabled",
+                    "action": "client.url.open",
+                    "args": {"url": "https://example.com"},
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+
+        attached.allow_remote_open = true;
+        for i in 0..MAX_REMOTE_OPENS {
+            assert!(attached.open_limiter.allow(Instant::now()), "call {i}");
+        }
+        assert!(!attached.open_limiter.allow(Instant::now()));
+        attached
+            .event(
+                "client_perform_requested",
+                &json!({
+                    "call_id": "limited",
+                    "action": "client.url.open",
+                    "args": {"url": "https://example.com"},
+                }),
+                &mut ctrl,
+            )
+            .await
+            .unwrap();
+
+        detach(&mut ctrl, &mut attached).await;
+        let replies = server.await.unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["call_id"], "disabled");
+        assert_eq!(replies[0]["error"]["code"], "refused");
+        assert_eq!(replies[1]["call_id"], "limited");
+        assert_eq!(replies[1]["error"]["code"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn recover_fails_fast_on_unsupported_revision_and_clears_token() {
+        let (listener, address) = crate::rex::test_support::bind_tcp().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = crate::rex::test_support::accept_ws(stream).await;
+            let _ = crate::rex::test_support::handshake_control(&mut ws, Some("tok-1"))
+                .await
+                .unwrap();
+            let mut bootstrap = serde_json::json!({
+                "client_id": "client:1",
+                "selected_session": {
+                    "session_id": "session:1",
+                    "view": {
+                        "active_window_id": "window:1",
+                        "windows": [{
+                            "window_id": "window:1",
+                            "label": "w",
+                            "focused_block_id": "block:1",
+                            "layers": [{"blocks": [{"block_id": "block:1", "label": "b"}]}]
+                        }]
+                    }
+                }
+            });
+            let mut got_focus = false;
+            let mut data_ws_holder = None;
+            while !got_focus || data_ws_holder.is_none() {
+                tokio::select! {
+                    accepted = listener.accept(), if data_ws_holder.is_none() => {
+                        let (data_stream, _) = accepted.unwrap();
+                        let mut data_ws = crate::rex::test_support::accept_ws(data_stream).await;
+                        let _ = futures_util::StreamExt::next(&mut data_ws).await;
+                        let mut welcome = vec![0x81u8];
+                        welcome.extend_from_slice(&[7u8; 16]);
+                        welcome.extend_from_slice(&[0u8; 7]);
+                        welcome.extend_from_slice(&1u64.to_le_bytes());
+                        futures_util::SinkExt::send(
+                            &mut data_ws,
+                            tokio_tungstenite::tungstenite::Message::Binary(welcome.into()),
+                        )
+                        .await
+                        .unwrap();
+                        data_ws_holder = Some(data_ws);
+                    }
+                    msg = futures_util::StreamExt::next(&mut ws), if !got_focus => {
+                        let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = msg
+                        else {
+                            break;
+                        };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let method = req["method"].as_str().unwrap();
+                        if method == "block.event" {
+                            got_focus = true;
+                            continue;
+                        }
+                        let id = &req["id"];
+                        let payload = match method {
+                            "session.bootstrap" => bootstrap.take(),
+                            "data.connect" => json!({
+                                "ticket": base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .encode([1u8; 16])
+                            }),
+                            _ => json!({}),
+                        };
+                        futures_util::SinkExt::send(
+                            &mut ws,
+                            tokio_tungstenite::tungstenite::Message::text(
+                                json!({"type": "response", "id": id, "seq": 0, "payload": payload})
+                                    .to_string(),
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+            drop(data_ws_holder);
+            drop(ws);
+
+            // Reconnect returns unsupported API revision.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = crate::rex::test_support::accept_ws(stream2).await;
+            let _ = futures_util::StreamExt::next(&mut ws2).await;
+            futures_util::SinkExt::send(
+                &mut ws2,
+                tokio_tungstenite::tungstenite::Message::text(
+                    json!({"type": "welcome", "api_revision": 1}).to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut ctrl, mut events) = Control::connect(&address, None).await.unwrap();
+        let mut attached = Attached::start(
+            &mut ctrl,
+            "session:1",
+            &address,
+            BlockSelection::Selectors(None, None),
+            (80, 24),
+            Theme::default(),
+        )
+        .await
+        .unwrap();
+        assert!(events.recv().await.is_none());
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut input = InputReader::from_channel(rx);
+        let mut token = ctrl.reconnect_token.clone();
+        assert!(token.is_some());
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            recover(
+                &mut token,
+                &mut ctrl,
+                &mut events,
+                &mut attached,
+                &mut input,
+            ),
+        )
+        .await
+        .expect("recover must fail fast")
+        .unwrap_err();
+        assert!(err.downcast_ref::<UnsupportedRevision>().is_some());
+        assert!(token.is_none(), "stale token must be cleared");
+        server.await.unwrap();
     }
 }

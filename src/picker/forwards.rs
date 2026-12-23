@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::app::{ForwardsList, TextInput};
 use crate::forward::spec::{Direction, ForwardSpec, parse_forward_spec};
-use crate::forward::tunnel::{ForwardEntry, ForwardManager, ForwardState, list_server_forwards};
+use crate::forward::tunnel::{ForwardEntry, ForwardState, list_server_forwards};
 use crate::rex::control::Control;
 use crate::rex::proto::ApiError;
 use crate::rex::{BlockRef, ServerAddress};
@@ -338,11 +338,10 @@ pub(super) async fn fetch_forwards_view(
     server_name: &str,
     session_id: &str,
     block_id: Option<&str>,
-    manager: &ForwardManager,
 ) -> ForwardsList {
     let (entries, ports, error) = match tokio::time::timeout(
         FORWARDS_FETCH_TIMEOUT,
-        fetch_forwards_view_inner(server, server_name, session_id, block_id, manager),
+        fetch_forwards_view_inner(server, server_name, session_id, block_id),
     )
     .await
     {
@@ -365,7 +364,6 @@ async fn fetch_forwards_view_inner(
     server_name: &str,
     session_id: &str,
     block_id: Option<&str>,
-    manager: &ForwardManager,
 ) -> (Vec<ForwardEntry>, Vec<ListeningPort>, Option<String>) {
     let mut ctrl = match Control::connect(server, None).await {
         Ok((ctrl, _events)) => ctrl,
@@ -380,12 +378,7 @@ async fn fetch_forwards_view_inner(
 
     let mut errors = Vec::new();
     let forwards = match list_server_forwards(&mut ctrl, Some(server_name), None).await {
-        Ok(mut entries) => {
-            for entry in &mut entries {
-                entry.owned_locally = manager.is_owned(&entry.block_id);
-            }
-            entries
-        }
+        Ok(entries) => entries,
         Err(err)
             if err
                 .downcast_ref::<ApiError>()
@@ -426,6 +419,8 @@ async fn fetch_forwards_view_inner(
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
+
+    use crate::forward::tunnel::ForwardManager;
 
     use base64::Engine as _;
     use futures_util::{SinkExt, StreamExt};

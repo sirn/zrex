@@ -15,7 +15,7 @@ const DATA_REF: &str = "terminal";
 pub(super) struct InflightCall {
     pub(super) method: &'static str,
     pub(super) timeout: Duration,
-    pub(super) rx: tokio::sync::oneshot::Receiver<Result<Value>>,
+    pub(super) pending: PendingCall,
     pub(super) deadline: tokio::time::Instant,
 }
 
@@ -25,10 +25,10 @@ pub(super) async fn finish_inflight(inflight: &mut Option<InflightCall>) -> Resu
     };
     let method = call.method;
     let timeout = call.timeout;
-    let outcome = tokio::time::timeout_at(call.deadline, &mut call.rx).await;
+    let outcome = tokio::time::timeout_at(call.deadline, call.pending.wait_pending()).await;
     *inflight = None;
     match outcome {
-        Ok(received) => received.map_err(|_| anyhow!("the control connection ended"))?,
+        Ok(received) => received,
         Err(_) => Err(anyhow::Error::new(CallTimeout(format!(
             "the server did not answer {method} within {}",
             format_timeout(timeout)
@@ -290,7 +290,10 @@ mod tests {
         let mut inflight = Some(InflightCall {
             method: "com.superlogical.terminal.write",
             timeout: CALL_TIME,
-            rx,
+            pending: crate::rex::control::PendingCall::from_receiver(
+                "com.superlogical.terminal.write",
+                rx,
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_millis(30),
         });
         let err = finish_inflight(&mut inflight).await.unwrap_err();
@@ -304,7 +307,7 @@ mod tests {
         let mut inflight = Some(InflightCall {
             method: "server.version",
             timeout: Duration::from_millis(20),
-            rx,
+            pending: crate::rex::control::PendingCall::from_receiver("server.version", rx),
             deadline: tokio::time::Instant::now() + Duration::from_millis(20),
         });
         let err = finish_inflight(&mut inflight).await.unwrap_err();

@@ -10,11 +10,17 @@ use tokio_tungstenite::tungstenite::http::Uri;
 use super::{OpenFailure, Transport, upgrade_websocket};
 use crate::rex::{Socket, with_timeout};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HttpAddress(String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct HttpAddress {
+    base: String,
+    display_base: String,
+}
 
 impl HttpAddress {
     pub(super) fn parse(scheme: &str, rest: &str) -> Result<Self> {
+        if rest.contains('?') || rest.contains('#') {
+            bail!("server URL must not contain a query string or fragment");
+        }
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
             bail!("no server address");
@@ -22,6 +28,9 @@ impl HttpAddress {
         let raw = format!("{scheme}://{rest}");
         let request = raw.as_str().into_client_request()?;
         let uri = request.uri();
+        if uri.query().is_some() {
+            bail!("server URL must not contain a query string or fragment");
+        }
         let authority = uri
             .authority()
             .ok_or_else(|| anyhow!("the server URL has no host"))?;
@@ -49,38 +58,44 @@ impl HttpAddress {
             .split_once('@')
             .map(|(user, _)| user)
             .filter(|user| !user.is_empty());
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .filter(|pq| *pq != "/");
+        let path = uri.path().trim_end_matches('/');
 
-        let mut normalized = format!("{scheme}://");
+        let mut base = format!("{scheme}://");
+        let mut display_base = format!("{scheme}://");
         if let Some(user) = userinfo {
-            normalized.push_str(user);
-            normalized.push('@');
+            base.push_str(user);
+            base.push('@');
         }
-        normalized.push_str(&host.to_ascii_lowercase());
+        let host_lower = host.to_ascii_lowercase();
+        base.push_str(&host_lower);
+        display_base.push_str(&host_lower);
         if let Some(port) = port {
-            let _ = write!(normalized, ":{port}");
+            let _ = write!(base, ":{port}");
+            let _ = write!(display_base, ":{port}");
         }
-        if let Some(pq) = path_and_query {
-            normalized.push_str(pq);
+        if !path.is_empty() {
+            base.push_str(path);
+            display_base.push_str(path);
         }
-        Ok(Self(normalized))
+        Ok(Self { base, display_base })
     }
 
     pub(super) fn loopback(addr: &str) -> Self {
-        Self(format!("ws://{addr}"))
+        let base = format!("ws://{addr}");
+        Self {
+            display_base: base.clone(),
+            base,
+        }
     }
 }
 
 impl Transport for HttpAddress {
     fn ws_url(&self, route: &str) -> String {
-        format!("{}{route}", self.0)
+        format!("{}{route}", self.base)
     }
 
     fn display_target(&self, route: &str) -> String {
-        self.ws_url(route)
+        format!("{}{route}", self.display_base)
     }
 
     async fn open_socket(
@@ -142,7 +157,10 @@ mod tests {
     #[test]
     fn normalizes_and_validates_network_urls() {
         let http = |url: &str| {
-            super::super::ServerAddress(super::super::Kind::Http(HttpAddress(url.to_owned())))
+            super::super::ServerAddress(super::super::Kind::Http(HttpAddress {
+                base: url.to_owned(),
+                display_base: url.to_owned(),
+            }))
         };
         assert_eq!(
             "https://Example.COM:443/".parse::<ServerAddress>().unwrap(),
@@ -202,11 +220,26 @@ mod tests {
             "http://example.com:",
             "http://[::1",
             "http:///path",
+            "http://example.com/rex?a=1",
+            "http://example.com/rex#frag",
         ] {
             assert!(
                 bad.parse::<ServerAddress>().is_err(),
                 "expected {bad:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn redacts_userinfo_in_display_target() {
+        let addr: ServerAddress = "https://alice:secret@example.com:8443/rex".parse().unwrap();
+        assert_eq!(
+            addr.ws_url("/api/control"),
+            "wss://alice:secret@example.com:8443/rex/api/control"
+        );
+        assert_eq!(
+            addr.display_target("/api/control"),
+            "wss://example.com:8443/rex/api/control"
+        );
     }
 }

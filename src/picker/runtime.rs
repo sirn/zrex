@@ -2,45 +2,47 @@
 //! messages for the model, paints what changed, and runs the effects the model
 //! asks for.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::error::Elapsed;
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{sleep_until, timeout};
 
 use super::app::{
-    App, AttachSelection, DiscoveryMsg, Effect, Feedback, ForwardOutcome, ForwardsMsg,
-    ForwardsTarget, Mode, Msg,
+    App, AttachSelection, DiscoveryMsg, Effect, Feedback, ForwardOutcome, ForwardsList,
+    ForwardsMsg, ForwardsTarget, Mode, Msg,
 };
 use super::forwards::{ForwardsAction, fetch_forwards_view, parse_custom_spec};
-use super::keys::take_queued_quit_key;
+use super::keys::{is_ctrl_c, is_quit_key, take_queued_quit_key};
 use super::listing::Listing;
 use super::manage::run_manage_op;
 use super::screen::RawModeGuard;
 use super::{
-    FORWARDS_ACTION_TIMEOUT, LoadedServers, PickerForwards, classify_attach_result,
+    DiscoveryPool, FORWARDS_ACTION_TIMEOUT, LoadedServers, PickerForwards, classify_attach_result,
     ensure_forward_lock, execute_attach, format_browser_url_for_listen, format_prefixed_error,
-    open_browser_url, server_gone, start_discovery,
+    open_browser_url, server_gone, start_discovery_pooled,
 };
 use crate::config::{DetachKey, PickerLayout, Server};
 use crate::forward::spec::{Direction, Endpoint, ForwardSpec};
 use crate::forward::store::PersistedForward;
-use crate::forward::tunnel::ForwardRequest;
+use crate::forward::tunnel::{ForwardEntry, ForwardRequest};
 use crate::rex::{BlockRef, control::Control, proto::ApiError};
 use crate::session;
 use crate::text::clean_one_line;
 
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
-const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunExit {
@@ -54,6 +56,8 @@ pub(super) trait Painter {
     /// Draws `listing`, which was derived from `app` for `area`. Without one
     /// the terminal is too small, and the frame must be blank, not skipped.
     fn paint(&mut self, app: &App, listing: Option<&Listing>) -> io::Result<()>;
+    /// Waits for the next terminal event without polling.
+    fn next_event(&mut self) -> impl future::Future<Output = io::Result<Event>>;
 }
 
 /// The terminal outside of one visit to the picker's screen. An attached block
@@ -70,18 +74,23 @@ pub(super) async fn run(
     loaded: &LoadedServers,
     detach_key: DetachKey,
     layout: PickerLayout,
-    forwards: &mut PickerForwards,
+    forwards: Rc<Mutex<PickerForwards>>,
 ) -> Result<RunExit> {
     let mut app = App::new(Vec::new(), Vec::new(), Vec::new());
     app.set_detach_key(detach_key);
     app.set_layout(layout);
-    if let Some(text) = forwards.startup_warning.take() {
+    if let Some(text) = forwards
+        .try_lock()
+        .expect("forwards uncontended at startup")
+        .startup_warning
+        .take()
+    {
         app.set_feedback(Feedback {
             text,
             is_error: true,
         });
     }
-    // Discovery futures are not `Send`, so their task needs a local set.
+    // Discovery and action futures are not `Send`, so their tasks need a local set.
     LocalSet::new()
         .run_until(async {
             let tty = RawModeGuard::enter()?;
@@ -120,6 +129,15 @@ impl Drop for DiscoveryPass {
     }
 }
 
+/// One background action task. Dropping it cancels the task.
+struct ActionTask(JoinHandle<()>);
+
+impl Drop for ActionTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Runtime<'a, T: Tty> {
     app: App,
     /// `None` while an attached block owns the terminal. It comes before `tty`
@@ -128,8 +146,13 @@ struct Runtime<'a, T: Tty> {
     tty: T,
     loaded: &'a LoadedServers,
     detach_key: DetachKey,
-    forwards: &'a mut PickerForwards,
+    forwards: Rc<Mutex<PickerForwards>>,
+    forwards_changed: Arc<Notify>,
+    pool: Rc<RefCell<DiscoveryPool>>,
     pass: Option<DiscoveryPass>,
+    active_action: Option<ActionTask>,
+    restore_tasks: Vec<ActionTask>,
+    deferred_discover: bool,
     tx: UnboundedSender<Msg>,
     rx: UnboundedReceiver<Msg>,
 }
@@ -140,8 +163,13 @@ impl<'a, T: Tty> Runtime<'a, T> {
         app: App,
         loaded: &'a LoadedServers,
         detach_key: DetachKey,
-        forwards: &'a mut PickerForwards,
+        forwards: Rc<Mutex<PickerForwards>>,
     ) -> io::Result<Self> {
+        let forwards_changed = forwards
+            .try_lock()
+            .expect("forwards uncontended during runtime init")
+            .manager
+            .changed_notifier();
         let (tx, rx) = unbounded_channel();
         let mut runtime = Self {
             app,
@@ -150,7 +178,12 @@ impl<'a, T: Tty> Runtime<'a, T> {
             loaded,
             detach_key,
             forwards,
+            forwards_changed,
+            pool: Rc::new(RefCell::new(DiscoveryPool::new())),
             pass: None,
+            active_action: None,
+            restore_tasks: Vec::new(),
+            deferred_discover: false,
             tx,
             rx,
         };
@@ -181,12 +214,29 @@ impl<'a, T: Tty> Runtime<'a, T> {
         if matches!(msg, Msg::Tick) {
             self.prune_forwards();
         }
+        if let Msg::Key(key) = msg
+            && self.active_action.is_some()
+        {
+            if is_mode_quit_key(&self.app.mode, key, self.detach_key) {
+                return Ok(Some(RunExit::Quit));
+            }
+            return Ok(None);
+        }
+        if matches!(msg, Msg::ManageDone(_) | Msg::ForwardDone(_)) {
+            self.active_action = None;
+            if self.drain_stale_input_after_action()? {
+                return Ok(Some(RunExit::Quit));
+            }
+        }
         let mut effects = Vec::new();
         if self.app.update(msg, &mut effects) {
             self.paint()?;
         }
         if let Some(exit) = self.execute_all(effects).await? {
             return Ok(Some(exit));
+        }
+        if self.active_action.is_none() && std::mem::take(&mut self.deferred_discover) {
+            self.discover();
         }
         if !self.app.discovering && self.app.refresh_at.is_none() {
             self.app.refresh_at = Some(Instant::now() + AUTO_REFRESH_INTERVAL);
@@ -207,17 +257,21 @@ impl<'a, T: Tty> Runtime<'a, T> {
             // the last effect left behind.
             biased;
             Some(msg) = self.rx.recv() => Ok(msg),
-            msg = next_input(&mut self.tty) => msg,
+            msg = next_input(open_painter(&mut self.painter)) => msg,
             () = refresh_due => Ok(Msg::RefreshDue),
-            () = sleep(TICK_INTERVAL) => Ok(Msg::Tick),
+            () = self.forwards_changed.notified() => Ok(Msg::Tick),
         }
     }
 
-    /// A forward can end on its own, or start with a restore, so the idle
-    /// clock looks for both.
+    /// A forward can end on its own, or start with a restore, so forward state
+    /// notifications trigger non-blocking pruning.
     fn prune_forwards(&mut self) {
-        let closed = self.forwards.manager.prune_finished();
-        let active = self.forwards.manager.active_count();
+        let Ok(mut forwards) = self.forwards.try_lock() else {
+            return;
+        };
+        let closed = forwards.manager.prune_finished();
+        let active = forwards.manager.active_count();
+        drop(forwards);
         if !closed.is_empty() || active != self.app.active_forwards_count {
             self.send(Msg::Forwards(ForwardsMsg::Pruned { active, closed }));
         }
@@ -238,31 +292,99 @@ impl<'a, T: Tty> Runtime<'a, T> {
             Effect::Quit => return Ok(Some(RunExit::Quit)),
             Effect::NoServer => return Ok(Some(RunExit::NoServer)),
             Effect::Attach(selection) => return self.attach(selection).await,
-            Effect::Discover => self.discover(),
-            Effect::RestoreForwards { server, live } => self.restore_forwards(server, live).await,
+            Effect::Discover => {
+                if self.active_action.is_some() {
+                    self.pass = None;
+                    self.deferred_discover = true;
+                } else {
+                    self.deferred_discover = false;
+                    self.discover();
+                }
+            }
+            Effect::RestoreForwards { server, live } => self.restore_forwards(server, live),
             Effect::Manage(op) => {
                 self.begin_action();
-                let result = run_manage_op(&self.app, op).await;
-                self.finish_action(Msg::ManageDone(result))?;
+                let server_index = op.target().server_index;
+                let server = self.app.servers[server_index].clone();
+                let tx = self.tx.clone();
+                let task = tokio::task::spawn_local(async move {
+                    let result = run_manage_op(server, server_index, op).await;
+                    let _ = tx.send(Msg::ManageDone(result));
+                });
+                self.active_action = Some(ActionTask(task));
             }
             Effect::OpenForwards(target) => {
                 self.begin_action();
-                let outcome = open_forwards_mode(&self.app, self.forwards, target).await;
-                self.finish_action(Msg::ForwardDone(outcome))?;
+                let server = self.app.servers.get(target.server_index).cloned();
+                let forwards = Rc::clone(&self.forwards);
+                let tx = self.tx.clone();
+                let task = tokio::task::spawn_local(async move {
+                    let outcome = open_forwards_mode(server, forwards, target).await;
+                    let _ = tx.send(Msg::ForwardDone(outcome));
+                });
+                self.active_action = Some(ActionTask(task));
             }
-            Effect::Forward(action) => {
-                self.begin_action();
-                let outcome = run_forwards_action(&self.app, self.forwards, action).await;
-                self.finish_action(Msg::ForwardDone(outcome))?;
-            }
+            Effect::Forward(action) => self.run_forward_effect(action).await,
         }
         Ok(None)
+    }
+
+    async fn run_forward_effect(&mut self, action: ForwardsAction) {
+        let fast_local = matches!(action, ForwardsAction::OpenForward { .. })
+            || matches!(
+                &action,
+                ForwardsAction::StartCustom { raw_spec } if parse_custom_spec(raw_spec).is_err()
+            );
+        if fast_local {
+            let feedback = match action {
+                ForwardsAction::OpenForward { listen_addr } => {
+                    match format_browser_url_for_listen(&listen_addr) {
+                        Some(url) => Some(open_browser_url(&url)),
+                        None => Some(Feedback {
+                            text: "Cannot open non-TCP forward in browser".to_owned(),
+                            is_error: true,
+                        }),
+                    }
+                }
+                ForwardsAction::StartCustom { raw_spec } => {
+                    let err = parse_custom_spec(&raw_spec).expect_err("checked above");
+                    Some(Feedback {
+                        text: format_prefixed_error("Invalid forward spec", &err),
+                        is_error: true,
+                    })
+                }
+                _ => unreachable!(),
+            };
+            let outcome = self.forwards.lock().await.outcome(feedback, Vec::new());
+            self.send(Msg::ForwardDone(outcome));
+            return;
+        }
+
+        let Some(ctx) = snapshot_forwards_context(&self.app, &action) else {
+            let feedback = matches!(&self.app.mode, Mode::Forwards(_)).then(server_gone);
+            let outcome = self.forwards.lock().await.outcome(feedback, Vec::new());
+            self.send(Msg::ForwardDone(outcome));
+            return;
+        };
+
+        self.begin_action();
+        let forwards = Rc::clone(&self.forwards);
+        let tx = self.tx.clone();
+        let task = tokio::task::spawn_local(async move {
+            let outcome = run_forwards_action_detached(ctx, forwards, action).await;
+            let _ = tx.send(Msg::ForwardDone(outcome));
+        });
+        self.active_action = Some(ActionTask(task));
     }
 
     fn discover(&mut self) {
         self.app.refresh_at = None;
         let epoch = self.app.discovery_epoch;
-        let mut stream = start_discovery(self.loaded);
+        let mut stream = start_discovery_pooled(
+            self.loaded,
+            self.app.discovery_silent,
+            Rc::clone(&self.pool),
+        );
         self.send(Msg::Discovery(DiscoveryMsg::Started {
             epoch,
             pending: stream.pending_names(),
@@ -282,19 +404,38 @@ impl<'a, T: Tty> Runtime<'a, T> {
         self.pass = Some(DiscoveryPass(task));
     }
 
-    /// Keeps the keys typed meanwhile, unlike the actions a key asks for:
-    /// every pass restores forwards, so dropping them would lose typing.
-    async fn restore_forwards(&mut self, server: Server, live: HashSet<String>) {
-        if let Some(feedback) = self.forwards.restore_for_server(&server, &live).await {
-            self.send(Msg::Forwards(ForwardsMsg::Restored { feedback }));
-        }
+    /// Runs saved-forward restoration in the background without blocking typing.
+    fn restore_forwards(&mut self, server: Server, live: HashSet<String>) {
+        self.restore_tasks.retain(|task| !task.0.is_finished());
+        let forwards = Rc::clone(&self.forwards);
+        let tx = self.tx.clone();
+        let task = tokio::task::spawn_local(async move {
+            let mut guard = forwards.lock().await;
+            let before_active = guard.manager.active_count();
+            let feedback = guard.restore_for_server(&server, &live).await;
+            let should_notify = guard.manager.active_count() != before_active
+                || feedback.is_some()
+                || guard.manager.has_pending_closed();
+            let changed = guard.manager.changed_notifier();
+            drop(guard);
+            if should_notify {
+                changed.notify_one();
+            }
+            if let Some(feedback) = feedback {
+                let _ = tx.send(Msg::Forwards(ForwardsMsg::Restored { feedback }));
+            }
+        });
+        self.restore_tasks.push(ActionTask(task));
     }
 
     async fn attach(&mut self, selection: AttachSelection) -> Result<Option<RunExit>> {
         self.begin_action();
+        self.active_action = None;
+        self.deferred_discover = false;
         // Nothing reads the results while the block owns the terminal. What the
         // pass already sent is dropped by its epoch.
         self.pass = None;
+        self.pool.borrow_mut().clear_connections();
         self.app.clear_busy();
         self.painter = None;
 
@@ -320,14 +461,22 @@ impl<'a, T: Tty> Runtime<'a, T> {
         self.app.refresh_at = None;
     }
 
-    /// Drops the keys typed while the action ran, because they were meant for
-    /// a frame that is gone.
-    fn finish_action(&mut self, result: Msg) -> io::Result<()> {
-        while self.tty.read_event()?.is_some() {}
+    /// Drops non-quit keys typed while an action ran (they were meant for a
+    /// frame that is gone), while preserving quit keys so stalling actions exit
+    /// immediately.
+    fn drain_stale_input_after_action(&mut self) -> io::Result<bool> {
+        let mut quit = false;
+        while let Some(event) = self.tty.read_event()? {
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+                && is_mode_quit_key(&self.app.mode, key, self.detach_key)
+            {
+                quit = true;
+            }
+        }
         // A resize can be among the dropped events.
         self.sync_size();
-        self.send(result);
-        Ok(())
+        Ok(quit)
     }
 
     fn sync_size(&mut self) {
@@ -340,41 +489,58 @@ impl<'a, T: Tty> Runtime<'a, T> {
     }
 }
 
-async fn next_input(tty: &mut impl Tty) -> io::Result<Msg> {
+fn is_mode_quit_key(mode: &Mode, key: crossterm::event::KeyEvent, detach_key: DetachKey) -> bool {
+    if matches!(mode, Mode::Forwards(_)) {
+        is_ctrl_c(key.code, key.modifiers)
+    } else {
+        is_quit_key(key.code, key.modifiers, detach_key)
+    }
+}
+
+async fn next_input(painter: &mut impl Painter) -> io::Result<Msg> {
     loop {
-        match tty.read_event()? {
-            Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+        match painter.next_event().await? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
                 return Ok(Msg::Key(key));
             }
-            Some(Event::Resize(width, height)) => {
+            Event::Resize(width, height) => {
                 return Ok(Msg::Resize(Rect::new(0, 0, width, height)));
             }
-            Some(_) => {}
-            None => sleep(INPUT_POLL_INTERVAL).await,
+            _ => {}
         }
+    }
+}
+
+fn stamp_owned_locally(forwards: &PickerForwards, loaded: &mut ForwardsList) {
+    for entry in &mut loaded.entries {
+        entry.owned_locally = forwards.manager.is_owned(&entry.block_id);
     }
 }
 
 /// Loads what the forwards tab lists. `update` has opened the tab by now.
 async fn open_forwards_mode(
-    app: &App,
-    forwards: &mut PickerForwards,
+    server: Option<Server>,
+    forwards: Rc<Mutex<PickerForwards>>,
     target: ForwardsTarget,
 ) -> ForwardOutcome {
-    let Some(server) = app.servers.get(target.server_index) else {
-        return forwards.outcome(Some(server_gone()), Vec::new());
+    let Some(server) = server else {
+        return forwards
+            .lock()
+            .await
+            .outcome(Some(server_gone()), Vec::new());
     };
-    let loaded = fetch_forwards_view(
+    let mut loaded = fetch_forwards_view(
         &server.address,
         &clean_one_line(&server.name),
         &target.session_id,
         target.block_id.as_deref(),
-        &forwards.manager,
     )
     .await;
+    let mut guard = forwards.lock().await;
+    stamp_owned_locally(&guard, &mut loaded);
     ForwardOutcome {
         loaded: Some(loaded),
-        ..forwards.outcome(None, Vec::new())
+        ..guard.outcome(None, Vec::new())
     }
 }
 
@@ -388,45 +554,61 @@ fn server_answered(close: &std::result::Result<Result<()>, Elapsed>) -> bool {
     }
 }
 
-async fn run_forwards_action(
-    app: &App,
-    forwards: &mut PickerForwards,
+struct ForwardsActionContext {
+    server: Server,
+    server_name: String,
+    session_id: String,
+    block_id: Option<String>,
+    existing_local_agent: Option<String>,
+    selected_entry: Option<ForwardEntry>,
+}
+
+fn snapshot_forwards_context(app: &App, action: &ForwardsAction) -> Option<ForwardsActionContext> {
+    let Mode::Forwards(view) = &app.mode else {
+        return None;
+    };
+    let server = app.servers.get(view.server_index)?.clone();
+    let existing_local_agent = view.local_agent_block().map(str::to_owned);
+    let selected_entry = match action {
+        ForwardsAction::CloseForward { block_id, .. } => view
+            .forwards
+            .iter()
+            .find(|entry| entry.block_id == *block_id)
+            .cloned(),
+        _ => None,
+    };
+    Some(ForwardsActionContext {
+        server,
+        server_name: view.server_name.clone(),
+        session_id: view.session_id.clone(),
+        block_id: view.block_id.clone(),
+        existing_local_agent,
+        selected_entry,
+    })
+}
+
+async fn run_forwards_action_detached(
+    ctx: ForwardsActionContext,
+    forwards: Rc<Mutex<PickerForwards>>,
     action: ForwardsAction,
 ) -> ForwardOutcome {
-    let (server_index, server_name, session_id, block_id, existing_local_agent, selected_entry) =
-        match &app.mode {
-            Mode::Forwards(view) => {
-                let agent_block = view.local_agent_block().map(str::to_owned);
-                let closing_entry = match &action {
-                    ForwardsAction::CloseForward { block_id, .. } => view
-                        .forwards
-                        .iter()
-                        .find(|entry| entry.block_id == *block_id)
-                        .cloned(),
-                    _ => None,
-                };
-                (
-                    view.server_index,
-                    view.server_name.clone(),
-                    view.session_id.clone(),
-                    view.block_id.clone(),
-                    agent_block,
-                    closing_entry,
-                )
-            }
-            _ => return forwards.outcome(None, Vec::new()),
-        };
-    let Some(server) = app.servers.get(server_index) else {
-        return forwards.outcome(Some(server_gone()), Vec::new());
-    };
+    let ForwardsActionContext {
+        server,
+        server_name,
+        session_id,
+        block_id,
+        existing_local_agent,
+        selected_entry,
+    } = ctx;
 
     let mut closed = Vec::new();
     // Whether the tab's lists have to be fetched again.
     let mut reload = false;
     let feedback = match action {
         ForwardsAction::ForwardPort { port, open_browser } => {
-            if let Some(error) = ensure_forward_lock(forwards) {
-                return forwards.outcome(Some(error), Vec::new());
+            let mut guard = forwards.lock().await;
+            if let Some(error) = ensure_forward_lock(&mut guard) {
+                return guard.outcome(Some(error), Vec::new());
             }
             let target_host = crate::forward::normalize_detected_host(&port.address);
             let spec = ForwardSpec {
@@ -445,7 +627,7 @@ async fn run_forwards_action(
                 PersistedForward::from_request(server_name.clone(), session_id.clone(), &request);
             match timeout(
                 FORWARDS_ACTION_TIMEOUT,
-                forwards.manager.start(
+                guard.manager.start(
                     server_name.clone(),
                     server.address.clone(),
                     session_id.clone(),
@@ -455,7 +637,8 @@ async fn run_forwards_action(
             .await
             {
                 Ok(Ok(started)) => {
-                    let save_warning = forwards.record_started(started.block_id.clone(), persisted);
+                    let save_warning = guard.record_started(started.block_id.clone(), persisted);
+                    drop(guard);
                     let url = format!("http://{}", started.bound_listen);
                     let mut feedback = if open_browser {
                         open_browser_url(&url)
@@ -486,75 +669,59 @@ async fn run_forwards_action(
                 }),
             }
         }
-        ForwardsAction::OpenForward { listen_addr } => {
-            let Some(url) = format_browser_url_for_listen(&listen_addr) else {
-                let error = Feedback {
-                    text: "Cannot open non-TCP forward in browser".to_owned(),
-                    is_error: true,
-                };
-                return forwards.outcome(Some(error), Vec::new());
-            };
-            Some(open_browser_url(&url))
-        }
-        ForwardsAction::StartCustom { raw_spec } => match parse_custom_spec(&raw_spec) {
-            Ok(spec) => {
-                if let Some(error) = ensure_forward_lock(forwards) {
-                    return forwards.outcome(Some(error), Vec::new());
-                }
-                let request = ForwardRequest::Spec(spec);
-                let persisted = PersistedForward::from_request(
-                    server_name.clone(),
-                    session_id.clone(),
-                    &request,
-                );
-                match timeout(
-                    FORWARDS_ACTION_TIMEOUT,
-                    forwards.manager.start(
-                        server_name.clone(),
-                        server.address.clone(),
-                        session_id.clone(),
-                        request,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(started)) => {
-                        let save_warning =
-                            forwards.record_started(started.block_id.clone(), persisted);
-                        reload = true;
-                        Some(match save_warning {
-                            Some(warning) => Feedback {
-                                text: warning,
-                                is_error: true,
-                            },
-                            None => Feedback {
-                                text: format!(
-                                    "Forwarding {} -> {}",
-                                    started.bound_listen, started.connect_display
-                                ),
-                                is_error: false,
-                            },
-                        })
-                    }
-                    Ok(Err(err)) => Some(Feedback {
-                        text: format_prefixed_error("Forward failed", &err),
-                        is_error: true,
-                    }),
-                    Err(_) => Some(Feedback {
-                        text: "Forward failed: timed out".to_owned(),
-                        is_error: true,
-                    }),
-                }
+        ForwardsAction::OpenForward { .. } => unreachable!("handled inline"),
+        ForwardsAction::StartCustom { raw_spec } => {
+            let spec = parse_custom_spec(&raw_spec).expect("invalid spec handled inline");
+            let mut guard = forwards.lock().await;
+            if let Some(error) = ensure_forward_lock(&mut guard) {
+                return guard.outcome(Some(error), Vec::new());
             }
-            Err(err) => Some(Feedback {
-                text: format_prefixed_error("Invalid forward spec", &err),
-                is_error: true,
-            }),
-        },
+            let request = ForwardRequest::Spec(spec);
+            let persisted =
+                PersistedForward::from_request(server_name.clone(), session_id.clone(), &request);
+            match timeout(
+                FORWARDS_ACTION_TIMEOUT,
+                guard.manager.start(
+                    server_name.clone(),
+                    server.address.clone(),
+                    session_id.clone(),
+                    request,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(started)) => {
+                    let save_warning = guard.record_started(started.block_id.clone(), persisted);
+                    reload = true;
+                    Some(match save_warning {
+                        Some(warning) => Feedback {
+                            text: warning,
+                            is_error: true,
+                        },
+                        None => Feedback {
+                            text: format!(
+                                "Forwarding {} -> {}",
+                                started.bound_listen, started.connect_display
+                            ),
+                            is_error: false,
+                        },
+                    })
+                }
+                Ok(Err(err)) => Some(Feedback {
+                    text: format_prefixed_error("Forward failed", &err),
+                    is_error: true,
+                }),
+                Err(_) => Some(Feedback {
+                    text: "Forward failed: timed out".to_owned(),
+                    is_error: true,
+                }),
+            }
+        }
         ForwardsAction::ToggleSshAgent => {
+            let mut guard = forwards.lock().await;
             if let Some(agent_block_id) = existing_local_agent {
-                let _ = forwards.manager.stop(&agent_block_id).await;
-                let _ = forwards.forget_closed(&server_name, &agent_block_id, None);
+                let _ = guard.manager.stop(&agent_block_id).await;
+                let _ = guard.forget_closed(&server_name, &agent_block_id, None);
                 closed.push(agent_block_id);
                 reload = true;
                 Some(Feedback {
@@ -562,8 +729,8 @@ async fn run_forwards_action(
                     is_error: false,
                 })
             } else {
-                if let Some(error) = ensure_forward_lock(forwards) {
-                    return forwards.outcome(Some(error), Vec::new());
+                if let Some(error) = ensure_forward_lock(&mut guard) {
+                    return guard.outcome(Some(error), Vec::new());
                 }
                 let sock = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty());
                 let Some(sock) = sock else {
@@ -571,7 +738,7 @@ async fn run_forwards_action(
                         text: "SSH_AUTH_SOCK is not set".to_owned(),
                         is_error: true,
                     };
-                    return forwards.outcome(Some(error), Vec::new());
+                    return guard.outcome(Some(error), Vec::new());
                 };
                 let request = ForwardRequest::SshAgent {
                     socket_path: PathBuf::from(sock),
@@ -583,7 +750,7 @@ async fn run_forwards_action(
                 );
                 match timeout(
                     FORWARDS_ACTION_TIMEOUT,
-                    forwards.manager.start(
+                    guard.manager.start(
                         server_name.clone(),
                         server.address.clone(),
                         session_id.clone(),
@@ -594,7 +761,7 @@ async fn run_forwards_action(
                 {
                     Ok(Ok(started)) => {
                         let save_warning =
-                            forwards.record_started(started.block_id.clone(), persisted);
+                            guard.record_started(started.block_id.clone(), persisted);
                         reload = true;
                         Some(match save_warning {
                             Some(warning) => Feedback {
@@ -622,11 +789,11 @@ async fn run_forwards_action(
             session_id: fwd_session_id,
             block_id: fwd_block_id,
         } => {
-            let was_owned = forwards.manager.is_owned(&fwd_block_id);
+            let was_owned = forwards.lock().await.manager.is_owned(&fwd_block_id);
             let feedback = if was_owned {
-                let _ = forwards.manager.stop(&fwd_block_id).await;
-                let _ =
-                    forwards.forget_closed(&server_name, &fwd_block_id, selected_entry.as_ref());
+                let mut guard = forwards.lock().await;
+                let _ = guard.manager.stop(&fwd_block_id).await;
+                let _ = guard.forget_closed(&server_name, &fwd_block_id, selected_entry.as_ref());
                 reload = true;
                 Feedback {
                     text: "Closed forward".to_owned(),
@@ -643,7 +810,8 @@ async fn run_forwards_action(
                 reload = server_answered(&close_res);
                 match close_res {
                     Ok(Ok(())) => {
-                        let _ = forwards.forget_closed(
+                        let mut guard = forwards.lock().await;
+                        let _ = guard.forget_closed(
                             &server_name,
                             &fwd_block_id,
                             selected_entry.as_ref(),
@@ -658,7 +826,8 @@ async fn run_forwards_action(
                             .downcast_ref::<ApiError>()
                             .is_some_and(ApiError::is_missing_target) =>
                     {
-                        let _ = forwards.forget_closed(
+                        let mut guard = forwards.lock().await;
+                        let _ = guard.forget_closed(
                             &server_name,
                             &fwd_block_id,
                             selected_entry.as_ref(),
@@ -688,23 +857,27 @@ async fn run_forwards_action(
             None
         }
     };
-    let loaded = if reload {
+
+    let mut loaded = if reload {
         Some(
             fetch_forwards_view(
                 &server.address,
                 &server_name,
                 &session_id,
                 block_id.as_deref(),
-                &forwards.manager,
             )
             .await,
         )
     } else {
         None
     };
+    let mut guard = forwards.lock().await;
+    if let Some(list) = loaded.as_mut() {
+        stamp_owned_locally(&guard, list);
+    }
     ForwardOutcome {
         loaded,
-        ..forwards.outcome(feedback, closed)
+        ..guard.outcome(feedback, closed)
     }
 }
 
@@ -745,6 +918,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeTerminal {
         events: Rc<RefCell<VecDeque<Event>>>,
+        notify: Rc<Notify>,
         frames: Rc<RefCell<Vec<String>>>,
         screens_opened: Rc<Cell<usize>>,
         area: Rc<Cell<Rect>>,
@@ -754,6 +928,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 events: Rc::default(),
+                notify: Rc::default(),
                 frames: Rc::default(),
                 screens_opened: Rc::default(),
                 area: Rc::new(Cell::new(Rect::new(0, 0, 100, 30))),
@@ -764,6 +939,7 @@ mod tests {
             self.events
                 .borrow_mut()
                 .extend(keys.iter().copied().map(Event::Key));
+            self.notify.notify_one();
         }
 
         fn resize(&self, width: u16, height: u16) {
@@ -771,6 +947,7 @@ mod tests {
             self.events
                 .borrow_mut()
                 .push_back(Event::Resize(width, height));
+            self.notify.notify_one();
         }
 
         fn frame_count(&self) -> usize {
@@ -794,6 +971,18 @@ mod tests {
                 .push(frame_text(app, listing, area.width, area.height).join("\n"));
             Ok(())
         }
+
+        async fn next_event(&mut self) -> io::Result<Event> {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(event) = self.events.borrow_mut().pop_front() {
+                    return Ok(event);
+                }
+                notified.await;
+            }
+        }
     }
 
     impl Tty for FakeTerminal {
@@ -812,7 +1001,7 @@ mod tests {
     struct Fixture {
         terminal: FakeTerminal,
         loaded: LoadedServers,
-        forwards: PickerForwards,
+        forwards: Rc<Mutex<PickerForwards>>,
     }
 
     impl Fixture {
@@ -826,14 +1015,14 @@ mod tests {
                 },
                 // No lock and an empty store keep the tests away from the
                 // user's saved forwards.
-                forwards: PickerForwards {
+                forwards: Rc::new(Mutex::new(PickerForwards {
                     manager: ForwardManager::new(),
                     store: ForwardStore::empty(),
                     lock: None,
                     restored_servers: HashSet::new(),
                     persisted_by_block: HashMap::new(),
                     startup_warning: None,
-                },
+                })),
             }
         }
 
@@ -843,7 +1032,7 @@ mod tests {
                 App::new(Vec::new(), Vec::new(), Vec::new()),
                 &self.loaded,
                 DetachKey::default(),
-                &mut self.forwards,
+                Rc::clone(&self.forwards),
             )
             .unwrap()
         }
@@ -943,15 +1132,17 @@ mod tests {
             load(&mut rt, &address, &["block:1"]).await;
 
             let typist = terminal.clone();
-            hang_up_after(listener, move || typist.type_keys(&[ENTER, CTRL_C, ENTER]));
+            hang_up_after(listener, move || typist.type_keys(&[ENTER, ESC, ENTER]));
             for key in opening {
                 terminal.type_keys(&[*key]);
                 assert_eq!(pump(&mut rt).await, None);
             }
             assert!(terminal.last_frame().contains('…'), "busy text was painted");
-            assert!(terminal.events.borrow().is_empty(), "the keys were drained");
 
-            assert_eq!(pump(&mut rt).await, None);
+            while rt.app.busy.is_some() {
+                assert_eq!(pump(&mut rt).await, None);
+            }
+            assert!(terminal.events.borrow().is_empty(), "the keys were drained");
             assert_eq!(rt.app.busy, None);
             assert_eq!(terminal.screens_opened.get(), 1, "Enter attached nothing");
             if opening.last() == Some(&ENTER) {
@@ -1040,9 +1231,11 @@ mod tests {
     }
 
     /// Starts a forward that the server at `address` hosts.
-    async fn start_a_tunnel(forwards: &mut PickerForwards, address: &ServerAddress) {
+    async fn start_a_tunnel(forwards: &Rc<Mutex<PickerForwards>>, address: &ServerAddress) {
         let spec = parse_forward_spec(Direction::Local, "0:localhost:3000").unwrap();
         forwards
+            .lock()
+            .await
             .manager
             .start(
                 "office".to_owned(),
@@ -1062,18 +1255,18 @@ mod tests {
                 let (listener, address) = bind_tcp().await;
                 let release = Rc::new(Notify::new());
                 serve_a_tunnel(listener, Rc::clone(&release));
-                let mut fixture = Fixture::new(Vec::new());
-                start_a_tunnel(&mut fixture.forwards, &address).await;
+                let fixture = Fixture::new(Vec::new());
+                start_a_tunnel(&fixture.forwards, &address).await;
                 release.notify_one();
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    while fixture.forwards.manager.active_count() != 0 {
+                    while fixture.forwards.lock().await.manager.active_count() != 0 {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .expect("the closed block ends the tunnel");
 
-                let outcome = fixture.forwards.outcome(None, Vec::new());
+                let outcome = fixture.forwards.lock().await.outcome(None, Vec::new());
                 assert_eq!(outcome.closed, ["block:tunnel"]);
                 assert_eq!(outcome.active, 0);
             })
@@ -1089,7 +1282,7 @@ mod tests {
                 serve_a_tunnel(listener, Rc::clone(&release));
                 let mut fixture = Fixture::new(Vec::new());
                 let terminal = fixture.terminal.clone();
-                start_a_tunnel(&mut fixture.forwards, &address).await;
+                start_a_tunnel(&fixture.forwards, &address).await;
                 let mut rt = fixture.runtime();
                 rt.send(connected_with(
                     rt.app.discovery_epoch,
@@ -1129,7 +1322,7 @@ mod tests {
                 let mut rt = fixture.runtime();
                 let (listener, address) = bind_tcp().await;
                 let typist = terminal.clone();
-                answer_not_found(listener, move || typist.type_keys(&[ESC, CTRL_C]));
+                answer_not_found(listener, move || typist.type_keys(&[ESC, ENTER]));
 
                 rt.send(connected_with(
                     rt.app.discovery_epoch,
@@ -1141,7 +1334,9 @@ mod tests {
                 assert!(terminal.last_frame().contains("8080"));
                 terminal.type_keys(&[CTRL_F]);
                 assert_eq!(pump(&mut rt).await, None);
-                assert_eq!(pump(&mut rt).await, None);
+                while rt.app.busy.is_some() {
+                    assert_eq!(pump(&mut rt).await, None);
+                }
 
                 // A close reports the closed forward, a refresh reports nothing.
                 for (key, busy, feedback, forwards_left) in [
@@ -1155,11 +1350,13 @@ mod tests {
                     terminal.type_keys(&[KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)]);
                     assert_eq!(pump(&mut rt).await, None);
                     assert!(terminal.last_frame().contains(busy));
-                    assert!(terminal.events.borrow().is_empty(), "the keys were drained");
                     assert_eq!(rt.app.busy.as_deref(), Some(busy));
                     assert_eq!(rt.app.forwards.len(), 1, "the result has not landed");
 
-                    assert_eq!(pump(&mut rt).await, None);
+                    while rt.app.busy.is_some() {
+                        assert_eq!(pump(&mut rt).await, None);
+                    }
+                    assert!(terminal.events.borrow().is_empty(), "the keys were drained");
                     assert_eq!(rt.app.busy, None);
                     let text = rt.app.feedback.as_ref().map(|f| f.text.as_str());
                     assert_eq!(text, feedback);
@@ -1224,7 +1421,9 @@ mod tests {
                 rt.app.mode = Mode::Forwards(Box::new(view));
                 terminal.type_keys(&[KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)]);
                 assert_eq!(pump(&mut rt).await, None);
-                assert_eq!(pump(&mut rt).await, None);
+                while rt.app.busy.is_some() {
+                    assert_eq!(pump(&mut rt).await, None);
+                }
 
                 let shown = rt.app.feedback.as_ref().expect("feedback");
                 assert!(shown.text.starts_with("Close forward failed"));
@@ -1278,7 +1477,9 @@ mod tests {
                 hang_up_after(listener, move || window.resize(60, 12));
                 terminal.type_keys(&[CTRL_F]);
                 assert_eq!(pump(&mut rt).await, None);
-                assert_eq!(pump(&mut rt).await, None);
+                while rt.app.busy.is_some() {
+                    assert_eq!(pump(&mut rt).await, None);
+                }
                 assert_eq!(rt.app.size, Rect::new(0, 0, 60, 12));
             })
             .await;
@@ -1286,18 +1487,27 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_tick_does_not_repaint() {
-        let mut fixture = Fixture::new(Vec::new());
-        let terminal = fixture.terminal.clone();
-        let mut rt = fixture.runtime();
-        let (_listener, address) = bind_tcp().await;
-        load(&mut rt, &address, &["block:1"]).await;
-        let before = terminal.frame_count();
-        assert!(before > 0);
-        rt.send(Msg::Tick);
-        assert_eq!(pump(&mut rt).await, None);
-        // Nothing is queued now, so this one waits for the clock.
-        assert_eq!(pump(&mut rt).await, None);
-        assert_eq!(terminal.frame_count(), before);
+        LocalSet::new()
+            .run_until(async {
+                let mut fixture = Fixture::new(Vec::new());
+                let terminal = fixture.terminal.clone();
+                let mut rt = fixture.runtime();
+                let (_listener, address) = bind_tcp().await;
+                load(&mut rt, &address, &["block:1"]).await;
+                let before = terminal.frame_count();
+                assert!(before > 0);
+                rt.send(Msg::Tick);
+                assert_eq!(pump(&mut rt).await, None);
+                assert_eq!(terminal.frame_count(), before);
+                // With no polling tick left, an idle runtime must stay asleep.
+                assert!(
+                    timeout(Duration::from_millis(120), rt.next_msg())
+                        .await
+                        .is_err(),
+                    "idle runtime woke spuriously"
+                );
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -1386,35 +1596,43 @@ mod tests {
 
     #[tokio::test]
     async fn a_quit_key_queued_during_attach_exits_without_a_new_screen() {
-        let mut fixture = Fixture::new(Vec::new());
-        let terminal = fixture.terminal.clone();
-        let mut rt = fixture.runtime();
-        let gone = "http://127.0.0.1:1".parse().unwrap();
-        load(&mut rt, &gone, &["block:1"]).await;
-        terminal.type_keys(&[ENTER, ESC, CTRL_C]);
-        assert_eq!(pump(&mut rt).await, Some(RunExit::Quit));
-        assert_eq!(terminal.screens_opened.get(), 1);
+        LocalSet::new()
+            .run_until(async {
+                let mut fixture = Fixture::new(Vec::new());
+                let terminal = fixture.terminal.clone();
+                let mut rt = fixture.runtime();
+                let gone = "http://127.0.0.1:1".parse().unwrap();
+                load(&mut rt, &gone, &["block:1"]).await;
+                terminal.type_keys(&[ENTER, ESC, CTRL_C]);
+                assert_eq!(pump(&mut rt).await, Some(RunExit::Quit));
+                assert_eq!(terminal.screens_opened.get(), 1);
+            })
+            .await;
     }
 
     #[tokio::test]
     async fn discovery_lands_while_a_dialog_is_open() {
-        let mut fixture = Fixture::new(Vec::new());
-        let terminal = fixture.terminal.clone();
-        let mut rt = fixture.runtime();
-        let (_listener, address) = bind_tcp().await;
-        load(&mut rt, &address, &["block:1"]).await;
-        terminal.type_keys(&[CTRL_K]);
-        assert_eq!(pump(&mut rt).await, None);
+        LocalSet::new()
+            .run_until(async {
+                let mut fixture = Fixture::new(Vec::new());
+                let terminal = fixture.terminal.clone();
+                let mut rt = fixture.runtime();
+                let (_listener, address) = bind_tcp().await;
+                load(&mut rt, &address, &["block:1"]).await;
+                terminal.type_keys(&[CTRL_K]);
+                assert_eq!(pump(&mut rt).await, None);
 
-        let epoch = rt.app.discovery_epoch;
-        rt.send(connected(epoch, &address, &["block:1", "block:2"]));
-        assert_eq!(pump(&mut rt).await, None);
-        assert_eq!(rt.app.targets.len(), 2);
-        assert!(matches!(rt.app.mode, Mode::Kill { .. }));
+                let epoch = rt.app.discovery_epoch;
+                rt.send(connected(epoch, &address, &["block:1", "block:2"]));
+                assert_eq!(pump(&mut rt).await, None);
+                assert_eq!(rt.app.targets.len(), 2);
+                assert!(matches!(rt.app.mode, Mode::Kill { .. }));
 
-        terminal.type_keys(&[ESC]);
-        assert_eq!(pump(&mut rt).await, None);
-        assert!(terminal.last_frame().contains("block:2"));
+                terminal.type_keys(&[ESC]);
+                assert_eq!(pump(&mut rt).await, None);
+                assert!(terminal.last_frame().contains("block:2"));
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -1442,6 +1660,108 @@ mod tests {
                 }
                 assert_eq!(terminal.frame_count(), before);
                 assert!(matches!(rt.app.mode, Mode::Kill { .. }));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_a_stalled_effect_immediately() {
+        let run = async |opening: &[KeyEvent]| {
+            let mut fixture = Fixture::new(Vec::new());
+            let terminal = fixture.terminal.clone();
+            let mut rt = fixture.runtime();
+            let (listener, address) = bind_tcp().await;
+            let _server = tokio::task::spawn_local(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            load(&mut rt, &address, &["block:1"]).await;
+
+            for key in opening {
+                terminal.type_keys(&[*key]);
+                assert_eq!(pump(&mut rt).await, None);
+            }
+            assert!(rt.app.busy.is_some());
+            assert!(rt.active_action.is_some());
+
+            terminal.type_keys(&[CTRL_C]);
+            let exit = timeout(Duration::from_millis(200), pump(&mut rt))
+                .await
+                .expect("Ctrl-C must cancel stalled effect immediately");
+            assert_eq!(exit, Some(RunExit::Quit));
+        };
+        LocalSet::new()
+            .run_until(async {
+                run(&[CTRL_K, ENTER]).await;
+                run(&[CTRL_F]).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn restore_forwards_runs_without_blocking_typing() {
+        use crate::forward::spec::parse_forward_spec;
+        use crate::forward::store::ForwardLock;
+
+        LocalSet::new()
+            .run_until(async {
+                let dir = std::env::temp_dir()
+                    .join(format!("zrex-rt-restore-{}", crate::rex::random_hex(4)));
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut store = ForwardStore::load_from(dir.join("forwards.json")).unwrap();
+                let spec = parse_forward_spec(Direction::Local, "0:localhost:3000").unwrap();
+                store
+                    .upsert(PersistedForward::from_request(
+                        "office".to_owned(),
+                        "session:1".to_owned(),
+                        &ForwardRequest::Spec(spec),
+                    ))
+                    .unwrap();
+                let lock = ForwardLock::try_acquire_at(&dir.join("forwards.lock"))
+                    .unwrap()
+                    .expect("fresh lock");
+
+                let (listener, address) = bind_tcp().await;
+                let accepted = Rc::new(Notify::new());
+                let accepted_srv = Rc::clone(&accepted);
+                let _server = tokio::task::spawn_local(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = listener.accept().await {
+                        accepted_srv.notify_one();
+                        held.push(stream);
+                    }
+                });
+
+                let mut fixture = Fixture::new(vec![server("office", &address)]);
+                {
+                    let mut guard = fixture.forwards.lock().await;
+                    guard.store = store;
+                    guard.lock = Some(lock);
+                }
+                let terminal = fixture.terminal.clone();
+                let mut rt = fixture.runtime();
+                let epoch = rt.app.discovery_epoch;
+                rt.send(connected(epoch, &address, &["block:1"]));
+                rt.send(Msg::Discovery(DiscoveryMsg::Finished { epoch }));
+                assert_eq!(pump(&mut rt).await, None);
+                assert_eq!(pump(&mut rt).await, None);
+
+                timeout(Duration::from_secs(2), accepted.notified())
+                    .await
+                    .expect("restore task should start connecting");
+
+                terminal.type_keys(&[KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)]);
+                let res = timeout(Duration::from_millis(200), pump(&mut rt))
+                    .await
+                    .expect("typing must stay responsive during restore");
+                assert_eq!(res, None);
+                assert_eq!(rt.app.attach_input.text(), "a");
+
+                drop(rt);
+                drop(fixture);
+                let _ = std::fs::remove_dir_all(&dir);
             })
             .await;
     }
