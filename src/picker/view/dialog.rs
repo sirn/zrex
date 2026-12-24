@@ -6,13 +6,18 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::app::{App, ListCursor, ManageChoice, Mode, TextInput};
-use super::super::listing::{DialogListing, DialogRows, FIXED_DIALOG_ROWS, dialog_chrome};
+use super::super::listing::{
+    DialogListing, DialogRows, FIXED_DIALOG_ROWS, ForwardsLine, dialog_chrome,
+};
 use super::super::style::{
-    styled_scope_row, styled_server_row, styled_tree_manage_row, styled_tree_session_row,
+    StyleRole, StyledSpan, styled_forwards_tab_row, styled_port_row, styled_scope_row,
+    styled_server_row, styled_tree_manage_row, styled_tree_session_row,
 };
 use super::super::theme::Theme;
 use super::super::tree::{ManageTreeLine, SessionTreeLine};
+use super::forwards;
 use super::rows;
+use crate::text::truncate_with_ellipsis;
 
 pub(super) fn render(
     f: &mut Frame,
@@ -34,7 +39,7 @@ pub(super) fn render(
                 &[("enter", "create"), ("esc", "cancel")]
             };
             (
-                "New session".to_owned(),
+                title_line("New session", theme),
                 Some(("Name: ", input)),
                 dialog_hint(server, "create here", items),
             )
@@ -46,7 +51,7 @@ pub(super) fn render(
                 &[("enter", "create"), ("esc", "cancel")]
             };
             (
-                "New window".to_owned(),
+                title_line("New window", theme),
                 Some(("Name: ", input)),
                 dialog_hint(session, "create here", items),
             )
@@ -61,7 +66,7 @@ pub(super) fn render(
             };
             let scope = choice.target.scope.label().to_lowercase();
             (
-                format!("Rename {scope}"),
+                title_line(&format!("Rename {scope}"), theme),
                 Some(("Name: ", input)),
                 DialogHint {
                     prefix: None,
@@ -82,7 +87,7 @@ pub(super) fn render(
                 &[("enter", "name"), ("esc", "cancel")]
             };
             (
-                "Rename".to_owned(),
+                title_line("Rename", theme),
                 None,
                 dialog_hint(&cursor.row, "rename this one", items),
             )
@@ -96,19 +101,39 @@ pub(super) fn render(
                 &[("enter", "kill"), ("esc", "cancel")]
             };
             (
-                "Kill".to_owned(),
+                title_line("Kill", theme),
                 None,
                 dialog_hint(&cursor.row, "kill this one", items),
             )
         }
-        Mode::Attach | Mode::Forwards(_) => return,
+        Mode::Forwards(view) => {
+            let items = forwards::bindings(view);
+            (
+                Line::from(vec![
+                    Span::styled("Forwards ".to_owned(), theme.heading()),
+                    Span::styled(format!("[{}] ", view.server_name), theme.accent()),
+                    Span::styled(view.session_label.clone(), theme.muted()),
+                ]),
+                view.custom_input
+                    .as_ref()
+                    .map(|input| ("Forward spec: ", input)),
+                DialogHint {
+                    prefix: None,
+                    items: items
+                        .iter()
+                        .map(|&(key, label)| (key, label.to_owned()))
+                        .collect(),
+                },
+            )
+        }
+        Mode::Attach => return,
     };
-    let lines = list_lines(listing, picked, columns, theme);
+    let lines = list_lines(listing, picked, columns, theme, state);
     dialog(
         f,
         area,
         theme,
-        &title,
+        title,
         lines,
         listing.first,
         height,
@@ -117,12 +142,17 @@ pub(super) fn render(
     );
 }
 
+fn title_line(text: &str, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(text.to_owned(), theme.heading()))
+}
+
 /// Draws the rows that the listing built for the dialog's list.
 fn list_lines(
     listing: &DialogListing,
     picked: Option<&ManageChoice>,
     columns: usize,
     theme: &Theme,
+    state: &App,
 ) -> Vec<Line<'static>> {
     let active = |row: usize| listing.selected_row == Some(row);
     match &listing.rows {
@@ -166,6 +196,40 @@ fn list_lines(
             })
             .collect(),
         DialogRows::Scopes(lines) => manage_lines(&listing.choices, lines, active, columns, theme),
+        DialogRows::Forwards(listing) => {
+            let Mode::Forwards(view) = &state.mode else {
+                return Vec::new();
+            };
+            listing
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(row, entry)| match entry {
+                    ForwardsLine::Header(title) => rows::line(
+                        &[StyledSpan {
+                            role: StyleRole::Server,
+                            text: truncate_with_ellipsis(title, columns),
+                            search_offset: None,
+                        }],
+                        &[],
+                        false,
+                        columns,
+                        theme,
+                    ),
+                    ForwardsLine::Empty(text) => rows::hint(text, theme),
+                    ForwardsLine::Forward { entry_index, .. } => {
+                        let spans = styled_forwards_tab_row(&view.forwards[*entry_index], columns);
+                        rows::line(&spans, &[], active(row), columns, theme)
+                    }
+                    ForwardsLine::Port { port_index, .. } => {
+                        let port = &view.ports[*port_index];
+                        let forwarded = view.is_port_forwarded(port.port);
+                        let spans = styled_port_row(port, forwarded, columns);
+                        rows::line(&spans, &[], active(row), columns, theme)
+                    }
+                })
+                .collect()
+        }
     }
 }
 
@@ -252,7 +316,7 @@ fn dialog(
     f: &mut Frame,
     area: Rect,
     theme: &Theme,
-    title: &str,
+    title: Line<'static>,
     lines: Vec<Line<'static>>,
     first: usize,
     body_height: u16,
@@ -274,13 +338,12 @@ fn dialog(
     );
     f.render_widget(Clear, rect);
     let border = theme.accent();
+    let mut title_spans = vec![Span::raw(" ")];
+    title_spans.extend(title.spans);
+    title_spans.push(Span::raw(" "));
     let block = Block::bordered()
         .border_style(border)
-        .title(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(title.to_owned(), theme.heading()),
-            Span::raw(" "),
-        ]))
+        .title(Line::from(title_spans))
         .title_bottom(bottom_hint(hint, width, theme));
     let inner = block.inner(rect);
     f.render_widget(block, rect);

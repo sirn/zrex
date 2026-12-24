@@ -517,7 +517,7 @@ fn stamp_owned_locally(forwards: &PickerForwards, loaded: &mut ForwardsList) {
     }
 }
 
-/// Loads what the forwards tab lists. `update` has opened the tab by now.
+/// Loads what the forwards dialog lists. `update` has opened it by now.
 async fn open_forwards_mode(
     server: Option<Server>,
     forwards: Rc<Mutex<PickerForwards>>,
@@ -602,7 +602,7 @@ async fn run_forwards_action_detached(
     } = ctx;
 
     let mut closed = Vec::new();
-    // Whether the tab's lists have to be fetched again.
+    // Whether the dialog's lists have to be fetched again.
     let mut reload = false;
     let feedback = match action {
         ForwardsAction::ForwardPort { port, open_browser } => {
@@ -1150,7 +1150,7 @@ mod tests {
                 assert!(rt.app.feedback.as_ref().is_some_and(|f| f.is_error));
             } else {
                 let Mode::Forwards(view) = &rt.app.mode else {
-                    panic!("the forwards tab stays open");
+                    panic!("the forwards modal stays open");
                 };
                 assert!(!view.loading && view.error.is_some());
             }
@@ -1344,7 +1344,7 @@ mod tests {
                     ('d', "Closing forward…", Some("Closed forward"), 0),
                 ] {
                     let Mode::Forwards(view) = &mut rt.app.mode else {
-                        panic!("the forwards tab is open");
+                        panic!("the forwards modal is open");
                     };
                     view.apply_loaded(vec![forward.clone()], Vec::new(), None);
                     terminal.type_keys(&[KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)]);
@@ -1428,7 +1428,7 @@ mod tests {
                 let shown = rt.app.feedback.as_ref().expect("feedback");
                 assert!(shown.text.starts_with("Close forward failed"));
                 let Mode::Forwards(view) = &rt.app.mode else {
-                    panic!("the forwards tab stays open");
+                    panic!("the forwards modal stays open");
                 };
                 assert_eq!(view.error, None, "nothing was fetched");
             })

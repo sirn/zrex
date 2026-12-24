@@ -31,10 +31,10 @@ pub(super) struct Listing {
     pub(super) status: Option<(String, StatusKind)>,
     /// Set while a dialog is open.
     pub(super) dialog: Option<DialogListing>,
-    /// Set while the forwards tab is open.
-    pub(super) forwards: Option<ForwardsListing>,
 }
 
+/// The centered box over the list: its rows, its cursor, and where its list
+/// starts. A dialog that does not fit gets no height and is not drawn.
 pub(super) struct DialogListing {
     /// The scopes a kill or rename dialog offers; empty for the other dialogs.
     pub(super) choices: Vec<ManageChoice>,
@@ -59,6 +59,8 @@ pub(super) enum DialogRows {
     /// The scope being renamed, above the name box.
     Picked,
     Scopes(Vec<ManageTreeLine>),
+    /// The port forwards and listening ports of the selected window.
+    Forwards(ForwardsListing),
 }
 
 impl DialogRows {
@@ -68,14 +70,13 @@ impl DialogRows {
             Self::Sessions(lines) => lines.len(),
             Self::Hint | Self::Picked => FIXED_DIALOG_ROWS,
             Self::Scopes(lines) => lines.len(),
+            Self::Forwards(listing) => listing.entries.len(),
         }
     }
 }
 
 pub(super) struct ForwardsListing {
     pub(super) entries: Vec<ForwardsLine>,
-    /// First row of `entries` on screen.
-    pub(super) first: usize,
 }
 
 pub(super) enum ForwardsLine {
@@ -123,13 +124,11 @@ impl Listing {
             layout.body.height
         });
         // A list that is not drawn keeps its origin, so scrolling stays sticky
-        // across a short frame, a hint in place of the rows, or a visit to the
-        // forwards tab.
+        // across a short frame or a hint in place of the rows.
         // Keep scroll origin sticky only when the list itself is absent, not
         // when a filter query stops matching (which resets the origin to 0).
         let list_missing = list_hint(app);
-        let hidden =
-            visible == 0 || list_missing.is_some() || matches!(app.mode, Mode::Forwards(_));
+        let hidden = visible == 0 || list_missing.is_some();
         let hint = list_missing.or_else(|| {
             (matches.is_empty() && !app.attach_input.text().is_empty()).then(|| {
                 format!(
@@ -150,10 +149,6 @@ impl Listing {
             )
         };
         let dialog = dialog_listing(app, layout.body);
-        let forwards = match &app.mode {
-            Mode::Forwards(view) => Some(forwards_listing(view, visible)),
-            _ => None,
-        };
         Some(Self {
             layout,
             rows,
@@ -163,7 +158,6 @@ impl Listing {
             hint,
             status,
             dialog,
-            forwards,
         })
     }
 }
@@ -340,6 +334,10 @@ fn dialog_listing(app: &App, body: Rect) -> Option<DialogListing> {
         Mode::Rename { selected, .. } | Mode::Kill { selected, .. } => selected.position(&choices),
         _ => None,
     };
+    let selected_forwards = match &app.mode {
+        Mode::Forwards(view) => Some(view.selected),
+        _ => None,
+    };
     // `anchor` is a heading row that scrolling must not leave above the list.
     let (first, rows, selected_row, anchor, has_input) = match &app.mode {
         Mode::NewSession { server, first, .. } => (
@@ -382,13 +380,54 @@ fn dialog_listing(app: &App, body: Rect) -> Option<DialogListing> {
                 .rposition(|line| matches!(line, ManageTreeLine::Host { .. }));
             (*first, DialogRows::Scopes(lines), selected, anchor, false)
         }
-        Mode::Attach | Mode::Forwards(_) => return None,
+        Mode::Forwards(view) => {
+            let entries = forwards_entries(view);
+            let selected = entries.iter().position(|line| {
+                matches!(
+                    line,
+                    ForwardsLine::Forward { row_index, .. }
+                        | ForwardsLine::Port { row_index, .. }
+                        if *row_index == view.selected
+                )
+            });
+            (
+                view.first,
+                DialogRows::Forwards(ForwardsListing { entries }),
+                selected,
+                None,
+                view.custom_input.is_some(),
+            )
+        }
+        Mode::Attach => return None,
     };
     let len = rows.len();
     let height = dialog_list_height(body, len, has_input);
     // A dialog that does not fit is not drawn, so it keeps its origin.
-    let first = match height {
-        Some(height) => {
+    let first = match (height, &rows) {
+        (None, _) => first,
+        (Some(height), DialogRows::Forwards(listing)) => {
+            let visible = usize::from(height);
+            scroll_tree_rows(
+                first,
+                &listing.entries,
+                visible,
+                |line| {
+                    matches!(
+                        line,
+                        ForwardsLine::Forward { .. } | ForwardsLine::Port { .. }
+                    )
+                },
+                |line| {
+                    matches!(
+                        line,
+                        ForwardsLine::Forward { row_index, .. }
+                            | ForwardsLine::Port { row_index, .. }
+                            if Some(*row_index) == selected_forwards
+                    )
+                },
+            )
+        }
+        (Some(height), _) => {
             let visible = usize::from(height);
             let selected = selected_row.unwrap_or(0);
             let mut first = scroll_first(first, selected, visible);
@@ -399,7 +438,6 @@ fn dialog_listing(app: &App, body: Rect) -> Option<DialogListing> {
             }
             first.min(len.saturating_sub(visible))
         }
-        None => first,
     };
     Some(DialogListing {
         choices,
@@ -587,13 +625,12 @@ fn dialog_list_height(area: Rect, rows: usize, has_input: bool) -> Option<u16> {
     Some(rows.min(area.height - chrome).max(1))
 }
 
-fn forwards_listing(view: &ForwardsView, visible: usize) -> ForwardsListing {
-    // A hint replaces the list while it loads.
+/// Rows of the forwards dialog: the active forwards, then the listening ports
+/// of the selected terminal.
+fn forwards_entries(view: &ForwardsView) -> Vec<ForwardsLine> {
+    // The loading hint takes the place of the list until the fetch lands.
     if view.loading {
-        return ForwardsListing {
-            entries: Vec::new(),
-            first: view.first,
-        };
+        return vec![ForwardsLine::Empty("Loading forwards and listening ports…")];
     }
     let mut entries = vec![ForwardsLine::Header("Active forwards")];
     if view.forwards.is_empty() {
@@ -620,29 +657,7 @@ fn forwards_listing(view: &ForwardsView, visible: usize) -> ForwardsListing {
         }
     }
 
-    let first = if visible == 0 {
-        view.first
-    } else {
-        scroll_tree_rows(
-            view.first,
-            &entries,
-            visible,
-            |line| {
-                matches!(
-                    line,
-                    ForwardsLine::Forward { .. } | ForwardsLine::Port { .. }
-                )
-            },
-            |line| {
-                matches!(
-                    line,
-                    ForwardsLine::Forward { row_index, .. } | ForwardsLine::Port { row_index, .. }
-                        if *row_index == view.selected
-                )
-            },
-        )
-    };
-    ForwardsListing { entries, first }
+    entries
 }
 
 /// Scrolls no further than needed to show the selected row, and pulls the
@@ -807,7 +822,7 @@ mod tests {
         assert!(matches!(app.mode, Mode::Kill { .. }));
     }
 
-    /// A loaded forwards view with more listening ports than a short frame holds.
+    /// A loaded forwards dialog with more listening ports than a short frame holds.
     fn open_forwards_view(app: &mut App) {
         let mut view = ForwardsView::new(
             0,
@@ -836,7 +851,7 @@ mod tests {
 
     fn forwards_origin(app: &mut App, area: Rect) -> usize {
         let listing = app.prepare(area).expect("listing");
-        listing.forwards.expect("forwards listing").first
+        listing.dialog.expect("forwards dialog").first
     }
 
     #[test]

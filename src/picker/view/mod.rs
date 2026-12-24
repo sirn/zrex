@@ -31,24 +31,13 @@ pub(super) fn render(f: &mut Frame, state: &App, listing: &Listing, theme: &Them
         .is_some_and(|dialog| dialog.height.is_none());
 
     let dialog_open = listing.dialog.is_some();
-    let filter_focused = !dialog_open
-        && match &state.mode {
-            Mode::Attach => true,
-            Mode::Forwards(view) => view.custom_input.is_some(),
-            _ => false,
-        };
+    let filter_focused = !dialog_open && matches!(state.mode, Mode::Attach);
 
     if let Some(filter) = filter {
         render_filter(f, filter, state, dialog_hidden, filter_focused, theme);
     }
 
-    if let (Mode::Forwards(view), Some(rows)) = (&state.mode, &listing.forwards) {
-        if framed {
-            forwards::render(f, body, state, view, rows, theme);
-        } else {
-            forwards::render_bare(f, body, view, rows, theme);
-        }
-    } else if framed {
+    if framed {
         attach::render(f, body, state, listing, !dialog_open, theme);
     } else {
         attach::render_bare(f, body, state, listing, theme);
@@ -134,7 +123,7 @@ fn tab_bar(state: &App, theme: &Theme, spaced: bool) -> Line<'static> {
         if spaced && index > 0 {
             spans.push(Span::raw(" "));
         }
-        let style = if !matches!(state.mode, Mode::Forwards(_)) && *tab == state.view {
+        let style = if *tab == state.view {
             theme.tab_active()
         } else {
             theme.tab_inactive()
@@ -206,11 +195,7 @@ fn right_title(state: &App, theme: &Theme) -> Line<'static> {
                 Span::raw(" "),
             ])
         }
-        Mode::Forwards(_) => Line::from(vec![
-            Span::raw(" "),
-            Span::styled("forwards".to_owned(), theme.accent()),
-            Span::raw(" "),
-        ]),
+        Mode::Forwards(_) => mode_title("forwards", theme),
         Mode::NewSession { .. } => mode_title("new session", theme),
         Mode::NewWindow { .. } => mode_title("new window", theme),
         Mode::Rename { .. } => mode_title("rename", theme),
@@ -289,7 +274,8 @@ fn footer_bindings(
                 items.push(("esc", "cancel"));
                 items
             }
-            Mode::Attach | Mode::Forwards(_) => unreachable!("dialog only opens in modal modes"),
+            Mode::Forwards(view) => return forwards::bindings(view).to_vec(),
+            Mode::Attach => unreachable!("dialog only opens in modal modes"),
         }
     } else {
         match &state.mode {
@@ -326,7 +312,7 @@ fn input_context(state: &App, dialog_hidden: bool) -> (String, Option<&TextInput
         }
         Mode::Kill { .. } => (press_enter(state, "kill"), None),
         Mode::Forwards(view) => match &view.custom_input {
-            Some(input) => ("Forward spec: ".to_owned(), Some(input)),
+            Some(_) => ("Type the forward spec, then press Enter".to_owned(), None),
             None => ("Press n to add a -L or -R forward".to_owned(), None),
         },
     }
@@ -677,10 +663,7 @@ mod tests {
                 send_key(&mut state, KeyCode::Char(key), KeyModifiers::CONTROL);
             }
             let listing = state.prepare(Rect::new(0, 0, 100, 30)).expect("listing");
-            assert_eq!(
-                listing.dialog.is_some(),
-                matches!(key, Some('k' | 'r' | 'n'))
-            );
+            assert_eq!(listing.dialog.is_some(), key.is_some());
             for (width, height) in [(60, 12), (23, 8), (8, 2), (1, 1)] {
                 frame_text(&state, Some(&listing), width, height);
             }
@@ -843,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn forwards_view_uses_consistent_header_focus_and_row_styles() {
+    fn forwards_modal_uses_consistent_header_focus_and_row_styles() {
         use crate::forward::tunnel::{ForwardEntry, ForwardState};
         use crate::session::{ListeningPort, TunnelFlavor};
         use ratatui::style::Modifier;
@@ -914,20 +897,27 @@ mod tests {
         state.mode = Mode::Forwards(Box::new(view));
 
         let buffer = render_buffer(&mut state, 80, 18);
-        // Both tabs sit inactive (gray) in Forwards mode.
+        // The list behind the modal keeps its selected tab.
         let (x, y) = cell_of(&buffer, "Windows");
-        assert_eq!(buffer[(x, y)].bg, Color::Gray);
+        assert_eq!(buffer[(x, y)].fg, Color::Black);
+        assert_eq!(buffer[(x, y)].bg, Color::Cyan);
         let (x, y) = cell_of(&buffer, "Agents");
         assert_eq!(buffer[(x, y)].bg, Color::Gray);
-        // The box border shows "forwards" in accent Cyan.
+        // The list stays behind the modal, and its border names the mode.
+        let screen = render_text(&mut state, 80, 18).join("\n");
+        assert!(screen.contains("[office] api / 1 nvim"), "{screen}");
         let (x, y) = cell_of(&buffer, "forwards");
-        assert_eq!(buffer[(x, y)].fg, Color::Cyan);
+        assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
+        // The modal border is accent Cyan and its title names the host and
+        // session it acts on.
+        let (x, y) = cell_of(&buffer, "Forwards [local] work");
+        assert_eq!(buffer[(x - 2, y)].symbol(), "┌");
+        assert_eq!(buffer[(x - 2, y)].fg, Color::Cyan);
+        assert!(x > 2, "the modal should not fill the frame");
         // The filter box is unfocused while browsing.
         let (tx, ty) = cell_of(&buffer, "Press n to add a -L or -R forward");
         assert!(buffer[(tx, ty)].modifier.contains(Modifier::DIM));
         assert_eq!(buffer[(0, 0)].fg, Color::Reset);
-        // Body title includes trailing space after session label.
-        cell_of(&buffer, " Forwards [local] work ");
         // Status colors reflect forward state.
         let (x, y) = cell_of(&buffer, "active · 1 conn · local");
         assert_eq!(buffer[(x, y)].fg, Color::Green);
@@ -939,11 +929,16 @@ mod tests {
         let (x, y) = cell_of(&buffer, "forwarded");
         assert_eq!(buffer[(x, y)].fg, Color::Green);
 
-        // Opening custom input switches focus to the top box.
+        // Opening custom input keeps the modal in front and moves the input
+        // into its own box.
         send_key(&mut state, KeyCode::Char('n'), KeyModifiers::NONE);
         let buffer = render_buffer(&mut state, 80, 18);
-        assert_eq!(buffer[(0, 0)].fg, Color::Cyan);
-        assert_eq!(buffer[(0, 3)].fg, Color::Reset);
+        assert_eq!(buffer[(0, 0)].fg, Color::Reset);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        let (x, y) = cell_of(&buffer, "Forward spec: ");
+        assert_eq!(buffer[(x, y)].fg, Color::Cyan);
+        let (x, y) = cell_of(&buffer, "Type the forward spec, then press Enter");
+        assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
     }
 
     #[test]
@@ -1149,6 +1144,6 @@ mod tests {
         empty_view.apply_loaded(Vec::new(), Vec::new(), None);
         state.mode = Mode::Forwards(Box::new(empty_view));
         let footer = footer_of(&mut state);
-        assert_eq!(footer, "n custom · a ssh-agent · r refresh · esc back");
+        assert_eq!(footer, "n custom · a ssh-agent · r refresh · esc close");
     }
 }

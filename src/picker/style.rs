@@ -34,7 +34,7 @@ pub(super) fn styled_server_row(server_name: &str, columns: usize) -> Vec<Styled
 /// A tunnel as the picker lists it: `-L :8080 -> localhost:8080` for a dial
 /// forward, `-R localhost:5660 -> :5660` for a listen one. The arrow always
 /// points from the listening side to the connecting side, which is the order
-/// the forwards tab uses, so one tunnel reads the same in both places.
+/// the forwards dialog uses, so one tunnel reads the same in both places.
 /// `server` adds the host prefix that flat rows carry; grouped rows leave it
 /// out.
 pub(super) fn styled_forward_row(

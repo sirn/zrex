@@ -1,11 +1,11 @@
-//! Forwards as the model sees them: the tab and the busy text go up before the
-//! runtime acts, and what the runtime reports lands here.
+//! Forwards as the model sees them: the dialog and the busy text go up before
+//! the runtime acts, and what the runtime reports lands here.
 
 use super::{App, ForwardOutcome, ForwardsList, ForwardsMsg, ForwardsTarget, Mode};
 use crate::picker::forwards::{ForwardsAction, ForwardsView, parse_custom_spec};
 
-/// Opens the tab while its lists load.
-pub(super) fn open_forwards_tab(app: &mut App, target: &ForwardsTarget) {
+/// Opens the dialog while its lists load.
+pub(super) fn open_forwards_modal(app: &mut App, target: &ForwardsTarget) {
     // The executor reports a server that is gone.
     let Some(server_name) = app.server_name(target.server_index) else {
         return;
@@ -126,7 +126,7 @@ mod tests {
         }
     }
 
-    /// One forward, listed under its host and in the open forwards tab.
+    /// One forward, listed under its host and in the open forwards dialog.
     fn app_fixture_with_forwards() -> App {
         let (targets, sessions, servers) = sample_fixture();
         let mut app = App::new(targets, sessions, servers);
@@ -146,7 +146,7 @@ mod tests {
 
     fn view(app: &App) -> &ForwardsView {
         let Mode::Forwards(view) = &app.mode else {
-            panic!("the forwards tab is open");
+            panic!("the forwards modal is open");
         };
         view
     }
@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reloaded_list_replaces_the_one_in_the_tab() {
+    fn a_reloaded_list_replaces_the_one_in_the_dialog() {
         let mut app = app_fixture_with_forwards();
         app.update(
             Msg::ForwardDone(ForwardOutcome {
@@ -225,7 +225,7 @@ mod tests {
 
     /// The executor prunes after it fetches, so the list can still name it.
     #[test]
-    fn a_forward_that_ended_during_the_fetch_stays_out_of_the_tab() {
+    fn a_forward_that_ended_during_the_fetch_stays_out_of_the_dialog() {
         let mut app = app_fixture_with_forwards();
         app.update(
             Msg::ForwardDone(ForwardOutcome {
@@ -332,7 +332,7 @@ mod tests {
     fn a_pruned_row_above_the_cursor_leaves_the_cursor_on_its_row() {
         let mut app = app_fixture_with_forwards();
         let Mode::Forwards(tab) = &mut app.mode else {
-            panic!("the forwards tab is open");
+            panic!("the forwards modal is open");
         };
         let entries = ["block:1", "block:2", "block:3"].map(forward).to_vec();
         tab.apply_loaded(entries, Vec::new(), None);
@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_tab_shows_it_before_anything_loads() {
+    fn opening_the_dialog_shows_it_before_anything_loads() {
         let (targets, sessions, servers) = sample_fixture();
         let mut app = App::new(targets, sessions, servers);
         let effects = send_key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
@@ -382,7 +382,7 @@ mod tests {
         ] {
             let mut app = app_fixture_with_forwards();
             let Mode::Forwards(tab) = &mut app.mode else {
-                panic!("the forwards tab is open");
+                panic!("the forwards modal is open");
             };
             tab.forwards[0].ssh_agent = agent;
             tab.ports = [3000, 5173].map(listening).to_vec();

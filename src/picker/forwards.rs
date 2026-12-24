@@ -104,7 +104,7 @@ impl ForwardsView {
         }
     }
 
-    /// The ssh-agent forward that this picker runs for the tab's session.
+    /// The ssh-agent forward that this picker runs for the dialog's session.
     pub(super) fn local_agent_block(&self) -> Option<&str> {
         self.forwards
             .iter()
