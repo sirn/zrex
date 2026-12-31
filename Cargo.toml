@@ -22,3 +22,10 @@ toml = { version = "1", default-features = false, features = ["std", "serde", "p
 unicode-width = "0.2"
 webpki-roots = "1"
 ratatui = "0.30"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+# Panics must unwind so Drop guards restore the terminal, so no panic = "abort".
+opt-level = "s"
