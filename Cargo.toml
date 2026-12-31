@@ -1,6 +1,6 @@
 [package]
 name = "zrex"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "A lightweight command-line client for a Rex server"
 repository = "https://github.com/sirn/zrex"
